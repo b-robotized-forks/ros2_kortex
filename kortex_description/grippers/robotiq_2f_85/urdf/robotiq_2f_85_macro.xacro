@@ -28,10 +28,10 @@
         com_port="${com_port}"
         use_fake_hardware="${use_fake_hardware}"
         mock_sensor_commands="${fake_sensor_commands}"
-        sim_ignition="${sim_gazebo}"
-        sim_isaac="${sim_isaac}"
-        isaac_joint_commands="${isaac_joint_commands}"
-        isaac_joint_states="${isaac_joint_states}">
+        sim_gazebo="${sim_gazebo}"
+        sim_topic_based="${sim_isaac}"
+        sim_joint_commands_topic="${isaac_joint_commands}"
+        sim_joint_states_topic="${isaac_joint_states}">
         <origin xyz="0 0 0" rpy="0 0 0" />
     </xacro:robotiq_gripper>
   </xacro:macro>
