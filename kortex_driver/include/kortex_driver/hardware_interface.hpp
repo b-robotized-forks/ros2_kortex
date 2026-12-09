@@ -107,6 +107,15 @@ public:
     const std::vector<std::string> & /*stop_interfaces*/) final;
 
   KORTEX_DRIVER_PUBLIC
+  CallbackReturn on_configure(const rclcpp_lifecycle::State & previous_state) final;
+
+  KORTEX_DRIVER_PUBLIC
+  CallbackReturn on_cleanup(const rclcpp_lifecycle::State & previous_state) final;
+
+  KORTEX_DRIVER_PUBLIC
+  CallbackReturn on_shutdown(const rclcpp_lifecycle::State & previous_state) final;
+
+  KORTEX_DRIVER_PUBLIC
   CallbackReturn on_activate(const rclcpp_lifecycle::State & previous_state) final;
 
   KORTEX_DRIVER_PUBLIC
@@ -119,6 +128,13 @@ public:
   return_type write(const rclcpp::Time & time, const rclcpp::Duration & period) final;
 
 private:
+  // connection data from the hardware parameters
+  std::string robot_ip_;
+  int port_ = 0;
+  int port_realtime_ = 0;
+  k_api::Session::CreateSessionInfo create_session_info_;
+  bool connected_ = false;
+
   k_api::TransportClientTcp transport_tcp_;
   k_api::RouterClient router_tcp_;
   k_api::SessionManager session_manager_;
@@ -223,6 +239,9 @@ private:
     k_api::Base::ServoingMode arm_mode, double position, double velocity, double force);
 
   void readGripperPosition();
+
+  void setSingleLevelServoing();
+  void disconnect();
 };
 
 }  // namespace kortex_driver

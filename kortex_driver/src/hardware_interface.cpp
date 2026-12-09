@@ -193,50 +193,16 @@ CallbackReturn KortexMultiInterfaceHardware::on_init(const hardware_interface::H
   gripper_command_max_velocity_ = std::stod(info_.hardware_parameters["gripper_max_velocity"]);
   gripper_command_max_force_ = std::stod(info_.hardware_parameters["gripper_max_force"]);
 
-  RCLCPP_INFO_STREAM(LOGGER, "Connecting to robot at " << robot_ip);
-
-  // connections
-  transport_tcp_.connect(robot_ip, port);
-  transport_udp_realtime_.connect(robot_ip, port_realtime);
-
-  // Set session data connection information
-  auto create_session_info = k_api::Session::CreateSessionInfo();
-  create_session_info.set_username(username);
-  create_session_info.set_password(password);
-  create_session_info.set_session_inactivity_timeout(session_inactivity_timeout);  // (milliseconds)
-  create_session_info.set_connection_inactivity_timeout(
+  // Connection data, used in on_configure
+  robot_ip_ = robot_ip;
+  port_ = port;
+  port_realtime_ = port_realtime;
+  create_session_info_.set_username(username);
+  create_session_info_.set_password(password);
+  create_session_info_.set_session_inactivity_timeout(
+    session_inactivity_timeout);  // (milliseconds)
+  create_session_info_.set_connection_inactivity_timeout(
     connection_inactivity_timeout);  // (milliseconds)
-
-  // Session manager service wrapper
-  RCLCPP_INFO(LOGGER, "Creating session for communication");
-  session_manager_.CreateSession(create_session_info);
-  session_manager_real_time_.CreateSession(create_session_info);
-  RCLCPP_INFO(LOGGER, "Session created");
-
-  // reset faults on activation, go back to low level servoing after
-  {
-    servoing_mode_hw_.set_servoing_mode(Kinova::Api::Base::SINGLE_LEVEL_SERVOING);
-    base_.SetServoingMode(servoing_mode_hw_);
-    arm_mode_ = Kinova::Api::Base::SINGLE_LEVEL_SERVOING;
-
-    try
-    {
-      base_.ClearFaults();
-    }
-    catch (k_api::KDetailedException & ex)
-    {
-      RCLCPP_ERROR_STREAM(LOGGER, "Kortex exception: " << ex.what());
-
-      RCLCPP_ERROR_STREAM(
-        LOGGER, "Error sub-code: " << k_api::SubErrorCodes_Name(
-                  k_api::SubErrorCodes((ex.getErrorInfo().getError().error_sub_code()))));
-    }
-
-    // low level servoing on startup
-    servoing_mode_hw_.set_servoing_mode(Kinova::Api::Base::LOW_LEVEL_SERVOING);
-    arm_mode_ = Kinova::Api::Base::LOW_LEVEL_SERVOING;
-    base_.SetServoingMode(servoing_mode_hw_);
-  }
 
   // initialize kortex api twist commandd
   {
@@ -248,10 +214,12 @@ CallbackReturn KortexMultiInterfaceHardware::on_init(const hardware_interface::H
     k_api_twist_ = k_api_twist_command_.mutable_twist();
   }
 
-  std::this_thread::sleep_for(std::chrono::milliseconds(500));
-
-  actuator_count_ = base_.GetActuatorCount().count();
-  RCLCPP_INFO(LOGGER, "Actuator count reported by robot is '%lu'", actuator_count_);
+  // The robot is not connected yet, so the arm size comes from the URDF.
+  // on_configure checks it against the actuator count of the robot.
+  actuator_count_ = static_cast<std::size_t>(std::count_if(
+    info_.joints.begin(), info_.joints.end(),
+    [this](const hardware_interface::ComponentInfo & joint)
+    { return joint.name != gripper_joint_name_; }));
 
   arm_positions_.resize(actuator_count_, std::numeric_limits<double>::quiet_NaN());
   arm_velocities_.resize(actuator_count_, std::numeric_limits<double>::quiet_NaN());
@@ -302,6 +270,104 @@ CallbackReturn KortexMultiInterfaceHardware::on_init(const hardware_interface::H
 
   RCLCPP_INFO(LOGGER, "Hardware Interface successfully configured");
   return CallbackReturn::SUCCESS;
+}
+
+CallbackReturn KortexMultiInterfaceHardware::on_configure(
+  const rclcpp_lifecycle::State & /* previous_state */)
+{
+  RCLCPP_INFO_STREAM(LOGGER, "Connecting to robot at " << robot_ip_);
+
+  // connections
+  router_tcp_.SetActivationStatus(true);
+  router_udp_realtime_.SetActivationStatus(true);
+  transport_tcp_.connect(robot_ip_, port_);
+  transport_udp_realtime_.connect(robot_ip_, port_realtime_);
+
+  // Session manager service wrapper
+  RCLCPP_INFO(LOGGER, "Creating session for communication");
+  session_manager_.CreateSession(create_session_info_);
+  session_manager_real_time_.CreateSession(create_session_info_);
+  connected_ = true;
+  RCLCPP_INFO(LOGGER, "Session created");
+
+  // reset faults, stay in single level servoing until on_activate
+  {
+    servoing_mode_hw_.set_servoing_mode(Kinova::Api::Base::SINGLE_LEVEL_SERVOING);
+    base_.SetServoingMode(servoing_mode_hw_);
+    arm_mode_ = Kinova::Api::Base::SINGLE_LEVEL_SERVOING;
+
+    try
+    {
+      base_.ClearFaults();
+    }
+    catch (k_api::KDetailedException & ex)
+    {
+      RCLCPP_ERROR_STREAM(LOGGER, "Kortex exception: " << ex.what());
+
+      RCLCPP_ERROR_STREAM(
+        LOGGER, "Error sub-code: " << k_api::SubErrorCodes_Name(
+                  k_api::SubErrorCodes((ex.getErrorInfo().getError().error_sub_code()))));
+    }
+  }
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+
+  const auto robot_actuator_count = static_cast<std::size_t>(base_.GetActuatorCount().count());
+  RCLCPP_INFO(LOGGER, "Actuator count reported by robot is '%lu'", robot_actuator_count);
+  if (robot_actuator_count != actuator_count_)
+  {
+    RCLCPP_FATAL(
+      LOGGER, "The URDF has %lu arm joints, but the robot reports %lu actuators.", actuator_count_,
+      robot_actuator_count);
+    disconnect();
+    return CallbackReturn::ERROR;
+  }
+
+  return CallbackReturn::SUCCESS;
+}
+
+CallbackReturn KortexMultiInterfaceHardware::on_cleanup(
+  const rclcpp_lifecycle::State & /* previous_state */)
+{
+  disconnect();
+  return CallbackReturn::SUCCESS;
+}
+
+CallbackReturn KortexMultiInterfaceHardware::on_shutdown(
+  const rclcpp_lifecycle::State & /* previous_state */)
+{
+  if (connected_)
+  {
+    setSingleLevelServoing();
+  }
+  disconnect();
+  return CallbackReturn::SUCCESS;
+}
+
+void KortexMultiInterfaceHardware::setSingleLevelServoing()
+{
+  auto servoing_mode = k_api::Base::ServoingModeInformation();
+  servoing_mode.set_servoing_mode(k_api::Base::ServoingMode::SINGLE_LEVEL_SERVOING);
+  base_.SetServoingMode(servoing_mode);
+  arm_mode_ = k_api::Base::ServoingMode::SINGLE_LEVEL_SERVOING;
+}
+
+void KortexMultiInterfaceHardware::disconnect()
+{
+  if (!connected_)
+  {
+    return;
+  }
+  // Close API session
+  session_manager_.CloseSession();
+  session_manager_real_time_.CloseSession();
+
+  // Deactivate the router and cleanly disconnect from the transport object
+  router_tcp_.SetActivationStatus(false);
+  transport_tcp_.disconnect();
+  router_udp_realtime_.SetActivationStatus(false);
+  transport_udp_realtime_.disconnect();
+  connected_ = false;
 }
 
 std::vector<hardware_interface::StateInterface>
@@ -671,6 +737,12 @@ CallbackReturn KortexMultiInterfaceHardware::on_activate(
   const rclcpp_lifecycle::State & /* previous_state */)
 {
   RCLCPP_INFO(LOGGER, "Activating KortexMultiInterfaceHardware...");
+
+  // low level servoing on activation
+  servoing_mode_hw_.set_servoing_mode(Kinova::Api::Base::LOW_LEVEL_SERVOING);
+  arm_mode_ = Kinova::Api::Base::LOW_LEVEL_SERVOING;
+  base_.SetServoingMode(servoing_mode_hw_);
+
   // first read
   auto base_feedback = base_cyclic_.RefreshFeedback();
 
@@ -739,20 +811,9 @@ CallbackReturn KortexMultiInterfaceHardware::on_deactivate(
 {
   RCLCPP_INFO(LOGGER, "Deactivating KortexMultiInterfaceHardware...");
 
-  auto servoing_mode = k_api::Base::ServoingModeInformation();
-  // Set back the servoing mode to Single Level Servoing
-  servoing_mode.set_servoing_mode(k_api::Base::ServoingMode::SINGLE_LEVEL_SERVOING);
-  base_.SetServoingMode(servoing_mode);
-
-  // Close API session
-  session_manager_.CloseSession();
-  session_manager_real_time_.CloseSession();
-
-  // Deactivate the router and cleanly disconnect from the transport object
-  router_tcp_.SetActivationStatus(false);
-  transport_tcp_.disconnect();
-  router_udp_realtime_.SetActivationStatus(false);
-  transport_udp_realtime_.disconnect();
+  // Set back the servoing mode to Single Level Servoing.
+  // The connection stays open until on_cleanup, so the hardware can be activated again.
+  setSingleLevelServoing();
 
   RCLCPP_INFO(LOGGER, "KortexMultiInterfaceHardware successfully deactivated!");
 
