@@ -746,6 +746,11 @@ CallbackReturn KortexMultiInterfaceHardware::on_activate(
   // first read
   auto base_feedback = base_cyclic_.RefreshFeedback();
 
+  // Start from an empty command, so the actuator and gripper motor lists do not grow
+  // with each activation
+  base_command_.clear_actuators();
+  base_command_.mutable_interconnect()->mutable_gripper_command()->clear_motor_cmd();
+
   // Add each actuator to the base_command_ and set the command to its current position
   for (std::size_t i = 0; i < actuator_count_; i++)
   {
