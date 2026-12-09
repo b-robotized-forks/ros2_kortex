@@ -30,7 +30,11 @@
     gripper_max_velocity:=100.0
     gripper_max_force:=100.0
     gripper_com_port:=/dev/ttyUSB0
-    moveit_active:=false">
+    moveit_active:=false
+    include_arm_ros2_control:=true">
+
+    <!-- include_arm_ros2_control:=false leaves the arm's <ros2_control> block to the
+         caller. It does not affect the gripper: load_gripper keeps its own logic. -->
 
     <!-- Include and load arm macro files -->
     <xacro:include filename="$(find kortex_description)/arms/${arm}/${dof}dof/urdf/${arm}_macro.xacro" />
@@ -61,7 +65,8 @@
       gripper_max_force="${gripper_max_force}"
       use_external_cable="${use_external_cable}"
       initial_positions="${initial_positions}"
-      moveit_active="${moveit_active}">
+      moveit_active="${moveit_active}"
+      include_ros2_control="${include_arm_ros2_control}">
       <xacro:insert_block name="origin" />
     </xacro:load_arm>
 
