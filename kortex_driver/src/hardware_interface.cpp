@@ -37,11 +37,6 @@
 #include "hardware_interface/types/hardware_interface_type_values.hpp"
 #include "rclcpp/rclcpp.hpp"
 
-namespace
-{
-const rclcpp::Logger LOGGER = rclcpp::get_logger("KortexMultiInterfaceHardware");
-}
-
 namespace kortex_driver
 {
 KortexMultiInterfaceHardware::KortexMultiInterfaceHardware()
@@ -76,122 +71,109 @@ KortexMultiInterfaceHardware::KortexMultiInterfaceHardware()
   gripper_joint_name_(""),
   use_internal_bus_gripper_comm_(false)
 {
-  RCLCPP_INFO(LOGGER, "Setting severity threshold to DEBUG");
-  auto ret = rcutils_logging_set_logger_level(LOGGER.get_name(), RCUTILS_LOG_SEVERITY_DEBUG);
-  if (ret != RCUTILS_RET_OK)
-  {
-    RCLCPP_ERROR(LOGGER, "Error setting severity: %s", rcutils_get_error_string().str);
-    rcutils_reset_error();
-  }
 }
 
-#ifdef ROS_DISTRO_JAZZY
 CallbackReturn KortexMultiInterfaceHardware::on_init(
   const hardware_interface::HardwareComponentInterfaceParams & params)
 {
-  RCLCPP_INFO(LOGGER, "Configuring Hardware Interface");
+  RCLCPP_INFO(get_logger(), "Configuring Hardware Interface");
   if (hardware_interface::SystemInterface::on_init(params) != CallbackReturn::SUCCESS)
   {
     return CallbackReturn::ERROR;
   }
-#else
-CallbackReturn KortexMultiInterfaceHardware::on_init(const hardware_interface::HardwareInfo & info)
-{
-  RCLCPP_INFO(LOGGER, "Configuring Hardware Interface");
-  if (hardware_interface::SystemInterface::on_init(info) != CallbackReturn::SUCCESS)
-  {
-    return CallbackReturn::ERROR;
-  }
-#endif
 
-#ifndef ROS_DISTRO_JAZZY
-  info_ = info;
-#endif
+  const auto & info = get_hardware_info();
+  // Returns an empty string for a missing parameter
+  const auto get_parameter = [&info](const std::string & name) -> std::string
+  {
+    const auto it = info.hardware_parameters.find(name);
+    return it == info.hardware_parameters.end() ? std::string() : it->second;
+  };
+
   // The robot's IP address.
-  std::string robot_ip = info_.hardware_parameters["robot_ip"];
+  std::string robot_ip = get_parameter("robot_ip");
   if (robot_ip.empty())
   {
-    RCLCPP_ERROR(LOGGER, "Robot ip is empty!");
+    RCLCPP_ERROR(get_logger(), "Robot ip is empty!");
     return CallbackReturn::ERROR;
   }
   else
   {
-    RCLCPP_INFO(LOGGER, "Robot ip is '%s'", robot_ip.c_str());
+    RCLCPP_INFO(get_logger(), "Robot ip is '%s'", robot_ip.c_str());
   }
   // Username to log into the robot controller
-  std::string username = info_.hardware_parameters["username"];
+  std::string username = get_parameter("username");
   if (username.empty())
   {
-    RCLCPP_ERROR(LOGGER, "Username is empty!");
+    RCLCPP_ERROR(get_logger(), "Username is empty!");
     return CallbackReturn::ERROR;
   }
   else
   {
-    RCLCPP_INFO(LOGGER, "Username is '%s'", username.c_str());
+    RCLCPP_INFO(get_logger(), "Username is '%s'", username.c_str());
   }
   // Password to log into the robot controller
-  std::string password = info_.hardware_parameters["password"];
+  std::string password = get_parameter("password");
   if (password.empty())
   {
-    RCLCPP_ERROR(LOGGER, "Password is empty!");
+    RCLCPP_ERROR(get_logger(), "Password is empty!");
     return CallbackReturn::ERROR;
   }
-  int port = std::stoi(info_.hardware_parameters["port"]);
+  int port = std::stoi(get_parameter("port"));
   if (port <= 0)
   {
-    RCLCPP_ERROR(LOGGER, "Incorrect port number!");
+    RCLCPP_ERROR(get_logger(), "Incorrect port number!");
     return CallbackReturn::ERROR;
   }
   else
   {
-    RCLCPP_INFO(LOGGER, "Port used '%d'", port);
+    RCLCPP_INFO(get_logger(), "Port used '%d'", port);
   }
-  int port_realtime = std::stoi(info_.hardware_parameters["port_realtime"]);
+  int port_realtime = std::stoi(get_parameter("port_realtime"));
   if (port_realtime <= 0)
   {
-    RCLCPP_ERROR(LOGGER, "Incorrect realtime port number!");
+    RCLCPP_ERROR(get_logger(), "Incorrect realtime port number!");
     return CallbackReturn::ERROR;
   }
   else
   {
-    RCLCPP_INFO(LOGGER, "Realtime port used '%d'", port_realtime);
+    RCLCPP_INFO(get_logger(), "Realtime port used '%d'", port_realtime);
   }
 
-  int session_inactivity_timeout =
-    std::stoi(info_.hardware_parameters["session_inactivity_timeout_ms"]);
+  int session_inactivity_timeout = std::stoi(get_parameter("session_inactivity_timeout_ms"));
   if (session_inactivity_timeout <= 0)
   {
-    RCLCPP_ERROR(LOGGER, "Incorrect session inactivity timeout!");
+    RCLCPP_ERROR(get_logger(), "Incorrect session inactivity timeout!");
     return CallbackReturn::ERROR;
   }
   else
   {
-    RCLCPP_INFO(LOGGER, "Session inactivity timeout is '%d'", session_inactivity_timeout);
+    RCLCPP_INFO(get_logger(), "Session inactivity timeout is '%d'", session_inactivity_timeout);
   }
-  int connection_inactivity_timeout =
-    std::stoi(info_.hardware_parameters["connection_inactivity_timeout_ms"]);
+  int connection_inactivity_timeout = std::stoi(get_parameter("connection_inactivity_timeout_ms"));
   if (connection_inactivity_timeout <= 0)
   {
-    RCLCPP_ERROR(LOGGER, "Incorrect connection inactivity timeout!");
+    RCLCPP_ERROR(get_logger(), "Incorrect connection inactivity timeout!");
     return CallbackReturn::ERROR;
   }
   else
   {
-    RCLCPP_INFO(LOGGER, "Connection inactivity timeout is '%d'", connection_inactivity_timeout);
+    RCLCPP_INFO(
+      get_logger(), "Connection inactivity timeout is '%d'", connection_inactivity_timeout);
   }
   // gripper joint name
-  gripper_joint_name_ = info_.hardware_parameters["gripper_joint_name"];
+  gripper_joint_name_ = get_parameter("gripper_joint_name");
   if (gripper_joint_name_.empty())
   {
-    RCLCPP_ERROR(LOGGER, "Gripper joint name is empty!");
+    RCLCPP_ERROR(get_logger(), "Gripper joint name is empty!");
   }
   else
   {
-    RCLCPP_INFO(LOGGER, "Gripper joint name is '%s'", gripper_joint_name_.c_str());
+    RCLCPP_INFO(get_logger(), "Gripper joint name is '%s'", gripper_joint_name_.c_str());
   }
 
-  gripper_command_max_velocity_ = std::stod(info_.hardware_parameters["gripper_max_velocity"]);
-  gripper_command_max_force_ = std::stod(info_.hardware_parameters["gripper_max_force"]);
+  gripper_command_max_velocity_ = std::stod(get_parameter("gripper_max_velocity"));
+  gripper_command_max_force_ = std::stod(get_parameter("gripper_max_force"));
 
   // Connection data, used in on_configure
   robot_ip_ = robot_ip;
@@ -217,7 +199,7 @@ CallbackReturn KortexMultiInterfaceHardware::on_init(const hardware_interface::H
   // The robot is not connected yet, so the arm size comes from the URDF.
   // on_configure checks it against the actuator count of the robot.
   actuator_count_ = static_cast<std::size_t>(std::count_if(
-    info_.joints.begin(), info_.joints.end(),
+    get_hardware_info().joints.begin(), get_hardware_info().joints.end(),
     [this](const hardware_interface::ComponentInfo & joint)
     { return joint.name != gripper_joint_name_; }));
 
@@ -235,16 +217,17 @@ CallbackReturn KortexMultiInterfaceHardware::on_init(const hardware_interface::H
   // set size of the twist interface
   twist_commands_.resize(6, 0.0);
 
-  for (const hardware_interface::ComponentInfo & joint : info_.joints)
+  for (const hardware_interface::ComponentInfo & joint : get_hardware_info().joints)
   {
     if (!(joint.command_interfaces[0].name == hardware_interface::HW_IF_POSITION ||
           joint.command_interfaces[0].name == hardware_interface::HW_IF_VELOCITY ||
           joint.command_interfaces[0].name == hardware_interface::HW_IF_EFFORT))
     {
       RCLCPP_FATAL(
-        LOGGER, "Joint '%s' has %s command interface. Expected %s, %s, or %s.", joint.name.c_str(),
-        joint.command_interfaces[0].name.c_str(), hardware_interface::HW_IF_POSITION,
-        hardware_interface::HW_IF_VELOCITY, hardware_interface::HW_IF_EFFORT);
+        get_logger(), "Joint '%s' has %s command interface. Expected %s, %s, or %s.",
+        joint.name.c_str(), joint.command_interfaces[0].name.c_str(),
+        hardware_interface::HW_IF_POSITION, hardware_interface::HW_IF_VELOCITY,
+        hardware_interface::HW_IF_EFFORT);
       return CallbackReturn::ERROR;
     }
 
@@ -253,29 +236,30 @@ CallbackReturn KortexMultiInterfaceHardware::on_init(const hardware_interface::H
           joint.state_interfaces[0].name == hardware_interface::HW_IF_EFFORT))
     {
       RCLCPP_FATAL(
-        LOGGER, "Joint '%s' has %s state interface. Expected %s, %s, or %s.", joint.name.c_str(),
-        joint.state_interfaces[0].name.c_str(), hardware_interface::HW_IF_POSITION,
-        hardware_interface::HW_IF_VELOCITY, hardware_interface::HW_IF_EFFORT);
+        get_logger(), "Joint '%s' has %s state interface. Expected %s, %s, or %s.",
+        joint.name.c_str(), joint.state_interfaces[0].name.c_str(),
+        hardware_interface::HW_IF_POSITION, hardware_interface::HW_IF_VELOCITY,
+        hardware_interface::HW_IF_EFFORT);
       return CallbackReturn::ERROR;
     }
   }
 
   if (
-    (info_.hardware_parameters["use_internal_bus_gripper_comm"] == "true") ||
-    (info_.hardware_parameters["use_internal_bus_gripper_comm"] == "True"))
+    (get_parameter("use_internal_bus_gripper_comm") == "true") ||
+    (get_parameter("use_internal_bus_gripper_comm") == "True"))
   {
     use_internal_bus_gripper_comm_ = true;
-    RCLCPP_INFO(LOGGER, "Using internal bus communication for gripper!");
+    RCLCPP_INFO(get_logger(), "Using internal bus communication for gripper!");
   }
 
-  RCLCPP_INFO(LOGGER, "Hardware Interface successfully configured");
+  RCLCPP_INFO(get_logger(), "Hardware Interface successfully configured");
   return CallbackReturn::SUCCESS;
 }
 
 CallbackReturn KortexMultiInterfaceHardware::on_configure(
   const rclcpp_lifecycle::State & /* previous_state */)
 {
-  RCLCPP_INFO_STREAM(LOGGER, "Connecting to robot at " << robot_ip_);
+  RCLCPP_INFO_STREAM(get_logger(), "Connecting to robot at " << robot_ip_);
 
   // connections
   router_tcp_.SetActivationStatus(true);
@@ -284,11 +268,11 @@ CallbackReturn KortexMultiInterfaceHardware::on_configure(
   transport_udp_realtime_.connect(robot_ip_, port_realtime_);
 
   // Session manager service wrapper
-  RCLCPP_INFO(LOGGER, "Creating session for communication");
+  RCLCPP_INFO(get_logger(), "Creating session for communication");
   session_manager_.CreateSession(create_session_info_);
   session_manager_real_time_.CreateSession(create_session_info_);
   connected_ = true;
-  RCLCPP_INFO(LOGGER, "Session created");
+  RCLCPP_INFO(get_logger(), "Session created");
 
   // reset faults, stay in single level servoing until on_activate
   {
@@ -302,23 +286,23 @@ CallbackReturn KortexMultiInterfaceHardware::on_configure(
     }
     catch (k_api::KDetailedException & ex)
     {
-      RCLCPP_ERROR_STREAM(LOGGER, "Kortex exception: " << ex.what());
+      RCLCPP_ERROR_STREAM(get_logger(), "Kortex exception: " << ex.what());
 
       RCLCPP_ERROR_STREAM(
-        LOGGER, "Error sub-code: " << k_api::SubErrorCodes_Name(
-                  k_api::SubErrorCodes((ex.getErrorInfo().getError().error_sub_code()))));
+        get_logger(), "Error sub-code: " << k_api::SubErrorCodes_Name(
+                        k_api::SubErrorCodes((ex.getErrorInfo().getError().error_sub_code()))));
     }
   }
 
   std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
   const auto robot_actuator_count = static_cast<std::size_t>(base_.GetActuatorCount().count());
-  RCLCPP_INFO(LOGGER, "Actuator count reported by robot is '%lu'", robot_actuator_count);
+  RCLCPP_INFO(get_logger(), "Actuator count reported by robot is '%lu'", robot_actuator_count);
   if (robot_actuator_count != actuator_count_)
   {
     RCLCPP_FATAL(
-      LOGGER, "The URDF has %lu arm joints, but the robot reports %lu actuators.", actuator_count_,
-      robot_actuator_count);
+      get_logger(), "The URDF has %lu arm joints, but the robot reports %lu actuators.",
+      actuator_count_, robot_actuator_count);
     disconnect();
     return CallbackReturn::ERROR;
   }
@@ -376,19 +360,23 @@ KortexMultiInterfaceHardware::export_state_interfaces()
   std::vector<hardware_interface::StateInterface> state_interfaces;
   std::vector<string> arm_joint_names;
 
-  for (std::size_t i = 0; i < info_.joints.size(); i++)
+  for (std::size_t i = 0; i < get_hardware_info().joints.size(); i++)
   {
-    RCLCPP_DEBUG(LOGGER, "export_state_interfaces for joint: %s", info_.joints[i].name.c_str());
-    if (info_.joints[i].name == gripper_joint_name_)
+    RCLCPP_DEBUG(
+      get_logger(), "export_state_interfaces for joint: %s",
+      get_hardware_info().joints[i].name.c_str());
+    if (get_hardware_info().joints[i].name == gripper_joint_name_)
     {
       state_interfaces.emplace_back(hardware_interface::StateInterface(
-        info_.joints[i].name, hardware_interface::HW_IF_POSITION, &gripper_position_));
+        get_hardware_info().joints[i].name, hardware_interface::HW_IF_POSITION,
+        &gripper_position_));
       state_interfaces.emplace_back(hardware_interface::StateInterface(
-        info_.joints[i].name, hardware_interface::HW_IF_VELOCITY, &gripper_velocity_));
+        get_hardware_info().joints[i].name, hardware_interface::HW_IF_VELOCITY,
+        &gripper_velocity_));
     }
     else
     {
-      arm_joint_names.emplace_back(info_.joints[i].name);
+      arm_joint_names.emplace_back(get_hardware_info().joints[i].name);
     }
   }
 
@@ -415,23 +403,24 @@ KortexMultiInterfaceHardware::export_command_interfaces()
   std::vector<hardware_interface::CommandInterface> command_interfaces;
   std::vector<string> arm_joint_names;
 
-  for (std::size_t i = 0; i < info_.joints.size(); i++)
+  for (std::size_t i = 0; i < get_hardware_info().joints.size(); i++)
   {
-    if (info_.joints[i].name == gripper_joint_name_)
+    if (get_hardware_info().joints[i].name == gripper_joint_name_)
     {
       command_interfaces.emplace_back(hardware_interface::CommandInterface(
-        info_.joints[i].name, hardware_interface::HW_IF_POSITION, &gripper_command_position_));
+        get_hardware_info().joints[i].name, hardware_interface::HW_IF_POSITION,
+        &gripper_command_position_));
 
       command_interfaces.emplace_back(hardware_interface::CommandInterface(
-        info_.joints[i].name, "set_gripper_max_velocity", &gripper_speed_command_));
+        get_hardware_info().joints[i].name, "set_gripper_max_velocity", &gripper_speed_command_));
       gripper_speed_command_ = gripper_command_max_velocity_;
       command_interfaces.emplace_back(hardware_interface::CommandInterface(
-        info_.joints[i].name, "set_gripper_max_effort", &gripper_force_command_));
+        get_hardware_info().joints[i].name, "set_gripper_max_effort", &gripper_force_command_));
       gripper_force_command_ = gripper_command_max_force_;
     }
     else
     {
-      arm_joint_names.emplace_back(info_.joints[i].name);
+      arm_joint_names.emplace_back(get_hardware_info().joints[i].name);
     }
   }
   for (std::size_t i = 0; i < arm_joint_names.size(); i++)
@@ -492,7 +481,7 @@ return_type KortexMultiInterfaceHardware::prepare_command_mode_switch(
   // add stop interface per joint in tmp var for later check
   for (const auto & key : stop_interfaces)
   {
-    for (auto & joint : info_.joints)
+    for (auto & joint : get_hardware_info().joints)
     {
       if (
         key == joint.name + "/" + hardware_interface::HW_IF_POSITION &&
@@ -521,7 +510,7 @@ return_type KortexMultiInterfaceHardware::prepare_command_mode_switch(
         // not supporting effort command interface
         //              start_modes_.emplace_back(hardware_interface::HW_IF_EFFORT);
         RCLCPP_ERROR(
-          LOGGER,
+          get_logger(),
           "KortexMultiInterfaceHardware does not support effort command "
           "interface!");
       }
@@ -543,7 +532,7 @@ return_type KortexMultiInterfaceHardware::prepare_command_mode_switch(
   // add start interface per joint in tmp var for later check
   for (const auto & key : start_interfaces)
   {
-    for (auto & joint : info_.joints)
+    for (auto & joint : get_hardware_info().joints)
     {
       if (
         key == joint.name + "/" + hardware_interface::HW_IF_POSITION &&
@@ -570,7 +559,7 @@ return_type KortexMultiInterfaceHardware::prepare_command_mode_switch(
       {
         continue;
         RCLCPP_ERROR(
-          LOGGER,
+          get_logger(),
           "KortexMultiInterfaceHardware does not support effort command "
           "interface!");
       }
@@ -650,12 +639,14 @@ return_type KortexMultiInterfaceHardware::prepare_command_mode_switch(
   // handle exclusiveness between twist and joint based controller
   if (twist_controller_running_ && start_joint_based_controller_ && !stop_twist_controller_)
   {
-    RCLCPP_ERROR(LOGGER, "Can't start joint based controller while twist controller is running!");
+    RCLCPP_ERROR(
+      get_logger(), "Can't start joint based controller while twist controller is running!");
     return hardware_interface::return_type::ERROR;
   }
   if (joint_based_controller_running_ && start_twist_controller_ && !stop_joint_based_controller_)
   {
-    RCLCPP_ERROR(LOGGER, "Can't start twist controller while joint based controller is running!");
+    RCLCPP_ERROR(
+      get_logger(), "Can't start twist controller while joint based controller is running!");
     return hardware_interface::return_type::ERROR;
   }
 
@@ -736,7 +727,7 @@ return_type KortexMultiInterfaceHardware::perform_command_mode_switch(
 CallbackReturn KortexMultiInterfaceHardware::on_activate(
   const rclcpp_lifecycle::State & /* previous_state */)
 {
-  RCLCPP_INFO(LOGGER, "Activating KortexMultiInterfaceHardware...");
+  RCLCPP_INFO(get_logger(), "Activating KortexMultiInterfaceHardware...");
 
   // low level servoing on activation
   servoing_mode_hw_.set_servoing_mode(Kinova::Api::Base::LOW_LEVEL_SERVOING);
@@ -760,7 +751,7 @@ CallbackReturn KortexMultiInterfaceHardware::on_activate(
   // Initialize gripper
   float gripper_initial_position =
     base_feedback.interconnect().gripper_feedback().motor()[0].position();
-  RCLCPP_INFO(LOGGER, "Gripper initial position is '%f'.", gripper_initial_position);
+  RCLCPP_INFO(get_logger(), "Gripper initial position is '%f'.", gripper_initial_position);
 
   // to radians
   gripper_command_position_ = gripper_initial_position / 100.0 * 0.81;
@@ -807,20 +798,20 @@ CallbackReturn KortexMultiInterfaceHardware::on_activate(
     arm_joints_control_level_[i] = integration_lvl_t::UNDEFINED;
   }
 
-  RCLCPP_INFO(LOGGER, "KortexMultiInterfaceHardware successfully activated!");
+  RCLCPP_INFO(get_logger(), "KortexMultiInterfaceHardware successfully activated!");
   return CallbackReturn::SUCCESS;
 }
 
 CallbackReturn KortexMultiInterfaceHardware::on_deactivate(
   const rclcpp_lifecycle::State & /* previous_state */)
 {
-  RCLCPP_INFO(LOGGER, "Deactivating KortexMultiInterfaceHardware...");
+  RCLCPP_INFO(get_logger(), "Deactivating KortexMultiInterfaceHardware...");
 
   // Set back the servoing mode to Single Level Servoing.
   // The connection stays open until on_cleanup, so the hardware can be activated again.
   setSingleLevelServoing();
 
-  RCLCPP_INFO(LOGGER, "KortexMultiInterfaceHardware successfully deactivated!");
+  RCLCPP_INFO(get_logger(), "KortexMultiInterfaceHardware successfully deactivated!");
 
   return CallbackReturn::SUCCESS;
 }
@@ -915,11 +906,11 @@ return_type KortexMultiInterfaceHardware::write(
     }
     catch (k_api::KDetailedException & ex)
     {
-      RCLCPP_ERROR_STREAM(LOGGER, "Kortex exception: " << ex.what());
+      RCLCPP_ERROR_STREAM(get_logger(), "Kortex exception: " << ex.what());
 
       RCLCPP_ERROR_STREAM(
-        LOGGER, "Error sub-code: " << k_api::SubErrorCodes_Name(
-                  k_api::SubErrorCodes((ex.getErrorInfo().getError().error_sub_code()))));
+        get_logger(), "Error sub-code: " << k_api::SubErrorCodes_Name(
+                        k_api::SubErrorCodes((ex.getErrorInfo().getError().error_sub_code()))));
       reset_fault_async_success_ = 0.0;
     }
     catch (...)
@@ -942,7 +933,7 @@ return_type KortexMultiInterfaceHardware::write(
       else
       {
         // Keep alive mode - no controller active
-        RCLCPP_DEBUG(LOGGER, "No controller active in SINGLE_LEVEL_SERVOING mode!");
+        RCLCPP_DEBUG(get_logger(), "No controller active in SINGLE_LEVEL_SERVOING mode!");
       }
 
       // gripper control
@@ -970,7 +961,7 @@ return_type KortexMultiInterfaceHardware::write(
       {
         // Keep alive mode - no controller active
         feedback_ = base_cyclic_.RefreshFeedback();
-        // RCLCPP_DEBUG(LOGGER, "No controller active in LOW_LEVEL_SERVOING mode !");
+        // RCLCPP_DEBUG(get_logger(), "No controller active in LOW_LEVEL_SERVOING mode !");
       }
     }
     else
@@ -978,7 +969,7 @@ return_type KortexMultiInterfaceHardware::write(
       // Keep alive mode - no controller active
       feedback_ = base_cyclic_.RefreshFeedback();
       RCLCPP_DEBUG(
-        LOGGER,
+        get_logger(),
         "Fault was not recognized on the robot but combination of Control Mode and Active State "
         "are not supported!");
     }
@@ -1024,26 +1015,26 @@ void KortexMultiInterfaceHardware::sendJointCommands()
   catch (k_api::KDetailedException & ex)
   {
     feedback_ = base_cyclic_.RefreshFeedback();
-    RCLCPP_ERROR_STREAM(LOGGER, "Kortex exception: " << ex.what());
+    RCLCPP_ERROR_STREAM(get_logger(), "Kortex exception: " << ex.what());
 
     RCLCPP_ERROR_STREAM(
-      LOGGER, "Error sub-code: " << k_api::SubErrorCodes_Name(
-                k_api::SubErrorCodes((ex.getErrorInfo().getError().error_sub_code()))));
+      get_logger(), "Error sub-code: " << k_api::SubErrorCodes_Name(
+                      k_api::SubErrorCodes((ex.getErrorInfo().getError().error_sub_code()))));
   }
   catch (std::runtime_error & ex_runtime)
   {
     feedback_ = base_cyclic_.RefreshFeedback();
-    RCLCPP_ERROR_STREAM(LOGGER, "Runtime error: " << ex_runtime.what());
+    RCLCPP_ERROR_STREAM(get_logger(), "Runtime error: " << ex_runtime.what());
   }
   catch (std::future_error & ex_future)
   {
     feedback_ = base_cyclic_.RefreshFeedback();
-    RCLCPP_ERROR_STREAM(LOGGER, "Future error: " << ex_future.what());
+    RCLCPP_ERROR_STREAM(get_logger(), "Future error: " << ex_future.what());
   }
   catch (std::exception & ex_std)
   {
     feedback_ = base_cyclic_.RefreshFeedback();
-    RCLCPP_ERROR_STREAM(LOGGER, "Standard exception: " << ex_std.what());
+    RCLCPP_ERROR_STREAM(get_logger(), "Standard exception: " << ex_std.what());
   }
 }
 
@@ -1083,12 +1074,12 @@ void KortexMultiInterfaceHardware::sendGripperCommand(
     }
     catch (k_api::KDetailedException & ex)
     {
-      RCLCPP_ERROR(LOGGER, "Exception caught while sending internal gripper command!");
-      RCLCPP_ERROR_STREAM(LOGGER, "Kortex exception: " << ex.what());
+      RCLCPP_ERROR(get_logger(), "Exception caught while sending internal gripper command!");
+      RCLCPP_ERROR_STREAM(get_logger(), "Kortex exception: " << ex.what());
 
       RCLCPP_ERROR_STREAM(
-        LOGGER, "Error sub-code: " << k_api::SubErrorCodes_Name(
-                  k_api::SubErrorCodes((ex.getErrorInfo().getError().error_sub_code()))));
+        get_logger(), "Error sub-code: " << k_api::SubErrorCodes_Name(
+                        k_api::SubErrorCodes((ex.getErrorInfo().getError().error_sub_code()))));
     }
   }
 }

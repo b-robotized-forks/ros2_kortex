@@ -8,22 +8,13 @@ if(POLICY CMP0135)
   cmake_policy(SET CMP0135 NEW)
 endif()
 
-# Default to C++14
+# Default to C++17
 if(NOT CMAKE_CXX_STANDARD)
-  set(CMAKE_CXX_STANDARD 14)
+  set(CMAKE_CXX_STANDARD 17)
 endif()
 
 if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options(-Wall -Wextra)
-endif()
-
-# Detect ROS distro for API compatibility
-if(DEFINED ENV{ROS_DISTRO})
-  if("$ENV{ROS_DISTRO}" STREQUAL "jazzy")
-    add_compile_definitions(ROS_DISTRO_JAZZY)
-  elseif("$ENV{ROS_DISTRO}" STREQUAL "humble")
-    add_compile_definitions(ROS_DISTRO_HUMBLE)
-  endif()
 endif()
 
 # this is needed by the kortex_api to tell it we are compiling for linux
