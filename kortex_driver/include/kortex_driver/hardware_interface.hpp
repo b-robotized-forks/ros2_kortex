@@ -31,6 +31,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "rclcpp/macros.hpp"
@@ -87,10 +88,12 @@ public:
   CallbackReturn on_init(const hardware_interface::HardwareComponentInterfaceParams & params) final;
 
   KORTEX_DRIVER_PUBLIC
-  std::vector<hardware_interface::StateInterface> export_state_interfaces() final;
+  std::vector<hardware_interface::InterfaceDescription>
+  export_unlisted_state_interface_descriptions() final;
 
   KORTEX_DRIVER_PUBLIC
-  std::vector<hardware_interface::CommandInterface> export_command_interfaces() final;
+  std::vector<hardware_interface::InterfaceDescription>
+  export_unlisted_command_interface_descriptions() final;
 
   KORTEX_DRIVER_PUBLIC
   return_type prepare_command_mode_switch(
@@ -224,6 +227,15 @@ private:
   double reset_fault_cmd_;
   double reset_fault_async_success_;
   double in_fault_;
+
+  // Name of each state interface and the member that holds its value
+  std::vector<std::pair<std::string, double *>> state_values_;
+  std::vector<hardware_interface::StateInterface::SharedPtr> state_handles_;
+  // Name of each command interface and the member that holds its value
+  std::vector<std::pair<std::string, double *>> command_values_;
+  std::vector<hardware_interface::CommandInterface::SharedPtr> command_handles_;
+  hardware_interface::CommandInterface::SharedPtr reset_fault_cmd_handle_;
+  hardware_interface::CommandInterface::SharedPtr reset_fault_async_success_handle_;
   static constexpr double NO_CMD = std::numeric_limits<double>::quiet_NaN();
 
   void sendTwistCommand();
@@ -234,6 +246,9 @@ private:
     k_api::Base::ServoingMode arm_mode, double position, double velocity, double force);
 
   void readGripperPosition();
+  void writeStateInterfaces();
+  void readCommandInterfaces();
+  void writeCommandInterfaces();
 
   void setSingleLevelServoing();
   void disconnect();

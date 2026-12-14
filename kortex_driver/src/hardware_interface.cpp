@@ -29,6 +29,8 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "kortex_driver/hardware_interface.hpp"
@@ -36,6 +38,29 @@
 
 #include "hardware_interface/types/hardware_interface_type_values.hpp"
 #include "rclcpp/rclcpp.hpp"
+
+namespace
+{
+// Descriptions of the interfaces that the URDF does not list
+std::vector<hardware_interface::InterfaceDescription> unlisted_descriptions(
+  const std::vector<std::pair<std::string, double *>> & values,
+  const std::unordered_map<std::string, hardware_interface::InterfaceDescription> & listed)
+{
+  std::vector<hardware_interface::InterfaceDescription> descriptions;
+  for (const auto & [name, value] : values)
+  {
+    if (listed.count(name) != 0)
+    {
+      continue;
+    }
+    const auto separator = name.rfind('/');
+    hardware_interface::InterfaceInfo interface_info;
+    interface_info.name = name.substr(separator + 1);
+    descriptions.emplace_back(name.substr(0, separator), interface_info);
+  }
+  return descriptions;
+}
+}  // namespace
 
 namespace kortex_driver
 {
@@ -217,6 +242,69 @@ CallbackReturn KortexMultiInterfaceHardware::on_init(
   // set size of the twist interface
   twist_commands_.resize(6, 0.0);
 
+  // The member vectors keep their size from here on, so the pointers stay valid
+  std::size_t arm_index = 0;
+  for (const auto & joint : get_hardware_info().joints)
+  {
+    if (joint.name == gripper_joint_name_)
+    {
+      state_values_.emplace_back(
+        joint.name + "/" + hardware_interface::HW_IF_POSITION, &gripper_position_);
+      state_values_.emplace_back(
+        joint.name + "/" + hardware_interface::HW_IF_VELOCITY, &gripper_velocity_);
+    }
+    else
+    {
+      state_values_.emplace_back(
+        joint.name + "/" + hardware_interface::HW_IF_POSITION, &arm_positions_[arm_index]);
+      state_values_.emplace_back(
+        joint.name + "/" + hardware_interface::HW_IF_VELOCITY, &arm_velocities_[arm_index]);
+      state_values_.emplace_back(
+        joint.name + "/" + hardware_interface::HW_IF_EFFORT, &arm_efforts_[arm_index]);
+      ++arm_index;
+    }
+  }
+  // state interface which reports if robot is faulted
+  state_values_.emplace_back("reset_fault/internal_fault", &in_fault_);
+
+  arm_index = 0;
+  for (const auto & joint : get_hardware_info().joints)
+  {
+    if (joint.name == gripper_joint_name_)
+    {
+      command_values_.emplace_back(
+        joint.name + "/" + hardware_interface::HW_IF_POSITION, &gripper_command_position_);
+      command_values_.emplace_back(
+        joint.name + "/set_gripper_max_velocity", &gripper_speed_command_);
+      command_values_.emplace_back(joint.name + "/set_gripper_max_effort", &gripper_force_command_);
+    }
+    else
+    {
+      command_values_.emplace_back(
+        joint.name + "/" + hardware_interface::HW_IF_POSITION, &arm_commands_positions_[arm_index]);
+      command_values_.emplace_back(
+        joint.name + "/" + hardware_interface::HW_IF_VELOCITY,
+        &arm_commands_velocities_[arm_index]);
+      command_values_.emplace_back(
+        joint.name + "/" + hardware_interface::HW_IF_EFFORT, &arm_commands_efforts_[arm_index]);
+      ++arm_index;
+    }
+  }
+  gripper_speed_command_ = gripper_command_max_velocity_;
+  gripper_force_command_ = gripper_command_max_force_;
+
+  // twist command interfaces
+  const std::vector<std::string> twist_names = {"twist.linear.x",  "twist.linear.y",
+                                                "twist.linear.z",  "twist.angular.x",
+                                                "twist.angular.y", "twist.angular.z"};
+  for (std::size_t i = 0; i < twist_names.size(); ++i)
+  {
+    command_values_.emplace_back("tcp/" + twist_names[i], &twist_commands_[i]);
+  }
+
+  command_values_.emplace_back("reset_fault/command", &reset_fault_cmd_);
+  command_values_.emplace_back("reset_fault/async_success", &reset_fault_async_success_);
+
   for (const hardware_interface::ComponentInfo & joint : get_hardware_info().joints)
   {
     if (!(joint.command_interfaces[0].name == hardware_interface::HW_IF_POSITION ||
@@ -259,6 +347,20 @@ CallbackReturn KortexMultiInterfaceHardware::on_init(
 CallbackReturn KortexMultiInterfaceHardware::on_configure(
   const rclcpp_lifecycle::State & /* previous_state */)
 {
+  state_handles_.clear();
+  for (const auto & [name, value] : state_values_)
+  {
+    state_handles_.push_back(get_state_interface_handle(name));
+  }
+  command_handles_.clear();
+  for (const auto & [name, value] : command_values_)
+  {
+    command_handles_.push_back(get_command_interface_handle(name));
+  }
+  reset_fault_cmd_handle_ = get_command_interface_handle("reset_fault/command");
+  reset_fault_async_success_handle_ = get_command_interface_handle("reset_fault/async_success");
+  writeCommandInterfaces();
+
   RCLCPP_INFO_STREAM(get_logger(), "Connecting to robot at " << robot_ip_);
 
   // connections
@@ -354,108 +456,16 @@ void KortexMultiInterfaceHardware::disconnect()
   connected_ = false;
 }
 
-std::vector<hardware_interface::StateInterface>
-KortexMultiInterfaceHardware::export_state_interfaces()
+std::vector<hardware_interface::InterfaceDescription>
+KortexMultiInterfaceHardware::export_unlisted_state_interface_descriptions()
 {
-  std::vector<hardware_interface::StateInterface> state_interfaces;
-  std::vector<string> arm_joint_names;
-
-  for (std::size_t i = 0; i < get_hardware_info().joints.size(); i++)
-  {
-    RCLCPP_DEBUG(
-      get_logger(), "export_state_interfaces for joint: %s",
-      get_hardware_info().joints[i].name.c_str());
-    if (get_hardware_info().joints[i].name == gripper_joint_name_)
-    {
-      state_interfaces.emplace_back(hardware_interface::StateInterface(
-        get_hardware_info().joints[i].name, hardware_interface::HW_IF_POSITION,
-        &gripper_position_));
-      state_interfaces.emplace_back(hardware_interface::StateInterface(
-        get_hardware_info().joints[i].name, hardware_interface::HW_IF_VELOCITY,
-        &gripper_velocity_));
-    }
-    else
-    {
-      arm_joint_names.emplace_back(get_hardware_info().joints[i].name);
-    }
-  }
-
-  for (std::size_t i = 0; i < arm_joint_names.size(); i++)
-  {
-    state_interfaces.emplace_back(hardware_interface::StateInterface(
-      arm_joint_names[i], hardware_interface::HW_IF_POSITION, &arm_positions_[i]));
-    state_interfaces.emplace_back(hardware_interface::StateInterface(
-      arm_joint_names[i], hardware_interface::HW_IF_VELOCITY, &arm_velocities_[i]));
-    state_interfaces.emplace_back(hardware_interface::StateInterface(
-      arm_joint_names[i], hardware_interface::HW_IF_EFFORT, &arm_efforts_[i]));
-  }
-
-  // state interface which reports if robot is faulted
-  state_interfaces.emplace_back(
-    hardware_interface::StateInterface("reset_fault", "internal_fault", &in_fault_));
-
-  return state_interfaces;
+  return unlisted_descriptions(state_values_, joint_state_interfaces_);
 }
 
-std::vector<hardware_interface::CommandInterface>
-KortexMultiInterfaceHardware::export_command_interfaces()
+std::vector<hardware_interface::InterfaceDescription>
+KortexMultiInterfaceHardware::export_unlisted_command_interface_descriptions()
 {
-  std::vector<hardware_interface::CommandInterface> command_interfaces;
-  std::vector<string> arm_joint_names;
-
-  for (std::size_t i = 0; i < get_hardware_info().joints.size(); i++)
-  {
-    if (get_hardware_info().joints[i].name == gripper_joint_name_)
-    {
-      command_interfaces.emplace_back(hardware_interface::CommandInterface(
-        get_hardware_info().joints[i].name, hardware_interface::HW_IF_POSITION,
-        &gripper_command_position_));
-
-      command_interfaces.emplace_back(hardware_interface::CommandInterface(
-        get_hardware_info().joints[i].name, "set_gripper_max_velocity", &gripper_speed_command_));
-      gripper_speed_command_ = gripper_command_max_velocity_;
-      command_interfaces.emplace_back(hardware_interface::CommandInterface(
-        get_hardware_info().joints[i].name, "set_gripper_max_effort", &gripper_force_command_));
-      gripper_force_command_ = gripper_command_max_force_;
-    }
-    else
-    {
-      arm_joint_names.emplace_back(get_hardware_info().joints[i].name);
-    }
-  }
-  for (std::size_t i = 0; i < arm_joint_names.size(); i++)
-  {
-    {
-      command_interfaces.emplace_back(hardware_interface::CommandInterface(
-        arm_joint_names[i], hardware_interface::HW_IF_POSITION, &arm_commands_positions_[i]));
-      command_interfaces.emplace_back(hardware_interface::CommandInterface(
-        arm_joint_names[i], hardware_interface::HW_IF_VELOCITY, &arm_commands_velocities_[i]));
-      command_interfaces.emplace_back(hardware_interface::CommandInterface(
-        arm_joint_names[i], hardware_interface::HW_IF_EFFORT, &arm_commands_efforts_[i]));
-    }
-  }
-
-  // register twist command interfaces
-  command_interfaces.emplace_back(
-    hardware_interface::CommandInterface("tcp", "twist.linear.x", &twist_commands_[0]));
-  command_interfaces.emplace_back(
-    hardware_interface::CommandInterface("tcp", "twist.linear.y", &twist_commands_[1]));
-  command_interfaces.emplace_back(
-    hardware_interface::CommandInterface("tcp", "twist.linear.z", &twist_commands_[2]));
-  command_interfaces.emplace_back(
-    hardware_interface::CommandInterface("tcp", "twist.angular.x", &twist_commands_[3]));
-  command_interfaces.emplace_back(
-    hardware_interface::CommandInterface("tcp", "twist.angular.y", &twist_commands_[4]));
-  command_interfaces.emplace_back(
-    hardware_interface::CommandInterface("tcp", "twist.angular.z", &twist_commands_[5]));
-
-  command_interfaces.emplace_back(
-    hardware_interface::CommandInterface("reset_fault", "command", &reset_fault_cmd_));
-
-  command_interfaces.emplace_back(hardware_interface::CommandInterface(
-    "reset_fault", "async_success", &reset_fault_async_success_));
-
-  return command_interfaces;
+  return unlisted_descriptions(command_values_, joint_command_interfaces_);
 }
 
 return_type KortexMultiInterfaceHardware::prepare_command_mode_switch(
@@ -719,6 +729,7 @@ return_type KortexMultiInterfaceHardware::perform_command_mode_switch(
   start_modes_.clear();
   stop_modes_.clear();
 
+  writeCommandInterfaces();
   block_write = false;
 
   return ret_val;
@@ -797,6 +808,8 @@ CallbackReturn KortexMultiInterfaceHardware::on_activate(
     }
     arm_joints_control_level_[i] = integration_lvl_t::UNDEFINED;
   }
+  writeStateInterfaces();
+  writeCommandInterfaces();
 
   RCLCPP_INFO(get_logger(), "KortexMultiInterfaceHardware successfully activated!");
   return CallbackReturn::SUCCESS;
@@ -858,6 +871,7 @@ return_type KortexMultiInterfaceHardware::read(
   // add mode that can't be easily reached
   in_fault_ += (feedback_.base().active_state() == k_api::Common::ARMSTATE_SERVOING_READY);
 
+  writeStateInterfaces();
   return return_type::OK;
 }
 
@@ -872,9 +886,37 @@ void KortexMultiInterfaceHardware::readGripperPosition()
   }
 }
 
+void KortexMultiInterfaceHardware::writeStateInterfaces()
+{
+  for (std::size_t i = 0; i < state_handles_.size(); ++i)
+  {
+    // Do not wait for the lock in the real-time loop
+    set_state(state_handles_[i], *state_values_[i].second, false);
+  }
+}
+
+void KortexMultiInterfaceHardware::readCommandInterfaces()
+{
+  for (std::size_t i = 0; i < command_handles_.size(); ++i)
+  {
+    // Do not wait for the lock in the real-time loop. On failure the last value stays.
+    get_command(command_handles_[i], *command_values_[i].second, false);
+  }
+}
+
+void KortexMultiInterfaceHardware::writeCommandInterfaces()
+{
+  for (std::size_t i = 0; i < command_handles_.size(); ++i)
+  {
+    set_command(command_handles_[i], *command_values_[i].second, false);
+  }
+}
+
 return_type KortexMultiInterfaceHardware::write(
   const rclcpp::Time & /*time*/, const rclcpp::Duration & /*period*/)
 {
+  readCommandInterfaces();
+
   if (block_write)
   {
     feedback_ = base_cyclic_.RefreshFeedback();
@@ -918,6 +960,8 @@ return_type KortexMultiInterfaceHardware::write(
       reset_fault_async_success_ = 0.0;
     }
     reset_fault_cmd_ = NO_CMD;
+    set_command(reset_fault_cmd_handle_, reset_fault_cmd_, false);
+    set_command(reset_fault_async_success_handle_, reset_fault_async_success_, false);
   }
 
   if (in_fault_ == 0.0)
