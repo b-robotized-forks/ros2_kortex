@@ -430,6 +430,46 @@ CallbackReturn KortexMultiInterfaceHardware::on_shutdown(
   return CallbackReturn::SUCCESS;
 }
 
+CallbackReturn KortexMultiInterfaceHardware::on_error(
+  const rclcpp_lifecycle::State & previous_state)
+{
+  RCLCPP_ERROR(
+    get_logger(), "Error in state '%s'. Closing the connection to the robot.",
+    previous_state.label().c_str());
+
+  if (connected_ && arm_mode_ == k_api::Base::ServoingMode::LOW_LEVEL_SERVOING)
+  {
+    // Short timeout, the connection can be broken
+    try
+    {
+      auto servoing_mode = k_api::Base::ServoingModeInformation();
+      servoing_mode.set_servoing_mode(k_api::Base::ServoingMode::SINGLE_LEVEL_SERVOING);
+      base_.SetServoingMode(servoing_mode, 0, {false, 0, 100});
+      arm_mode_ = k_api::Base::ServoingMode::SINGLE_LEVEL_SERVOING;
+    }
+    catch (const std::exception & ex)
+    {
+      RCLCPP_ERROR(get_logger(), "Could not set single level servoing: %s", ex.what());
+    }
+  }
+  disconnect();
+
+  // The controllers are stopped without a mode switch, so start again from no controller
+  joint_based_controller_running_ = twist_controller_running_ = gripper_controller_running_ =
+    fault_controller_running_ = false;
+  stop_joint_based_controller_ = stop_twist_controller_ = stop_gripper_controller_ =
+    stop_fault_controller_ = false;
+  start_joint_based_controller_ = start_twist_controller_ = start_gripper_controller_ =
+    start_fault_controller_ = false;
+  start_modes_.clear();
+  stop_modes_.clear();
+  block_write = false;
+  first_pass_ = true;
+
+  // The hardware goes to unconfigured. on_configure connects again.
+  return CallbackReturn::SUCCESS;
+}
+
 void KortexMultiInterfaceHardware::setSingleLevelServoing()
 {
   auto servoing_mode = k_api::Base::ServoingModeInformation();
@@ -444,9 +484,18 @@ void KortexMultiInterfaceHardware::disconnect()
   {
     return;
   }
-  // Close API session
-  session_manager_.CloseSession();
-  session_manager_real_time_.CloseSession();
+  // Close API session. Continue on failure, the connection can be broken.
+  for (auto * session_manager : {&session_manager_, &session_manager_real_time_})
+  {
+    try
+    {
+      session_manager->CloseSession();
+    }
+    catch (const std::exception & ex)
+    {
+      RCLCPP_ERROR(get_logger(), "Could not close the session: %s", ex.what());
+    }
+  }
 
   // Deactivate the router and cleanly disconnect from the transport object
   router_tcp_.SetActivationStatus(false);

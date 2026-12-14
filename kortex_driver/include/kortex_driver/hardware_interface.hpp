@@ -114,6 +114,9 @@ public:
   CallbackReturn on_shutdown(const rclcpp_lifecycle::State & previous_state) final;
 
   KORTEX_DRIVER_PUBLIC
+  CallbackReturn on_error(const rclcpp_lifecycle::State & previous_state) final;
+
+  KORTEX_DRIVER_PUBLIC
   CallbackReturn on_activate(const rclcpp_lifecycle::State & previous_state) final;
 
   KORTEX_DRIVER_PUBLIC
