@@ -28,6 +28,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
@@ -152,8 +153,19 @@ private:
   k_api::BaseCyclic::BaseCyclicClient base_cyclic_;
   k_api::BaseCyclic::Command base_command_;
   std::size_t actuator_count_;
-  // To minimize bandwidth we synchronize feedback with the robot only when write() is called
+  // Newest reply of the robot. The reply callback writes it in read().
   k_api::BaseCyclic::Feedback feedback_;
+  // Sequence number of the last frame sent, and of the reply in feedback_
+  std::uint64_t sent_seq_ = 0;
+  std::uint64_t newest_seq_ = 0;
+  // Number of replies received. read() stops reading when a call brings no new reply.
+  std::uint64_t replies_ = 0;
+  // read() returns ERROR when more frames than this are sent without a reply
+  std::uint64_t max_feedback_age_cycles_ = 10;
+  // Maximum calls of processReceive() in one read()
+  static constexpr int MAX_REPLIES_PER_READ = 8;
+  // True when active: write() sends the frames. When inactive, read() requests the feedback.
+  std::atomic<bool> active_ = false;
   std::vector<double> arm_commands_positions_;
   std::vector<double> arm_commands_velocities_;
   std::vector<double> arm_commands_efforts_;
@@ -214,9 +226,6 @@ private:
   bool start_gripper_controller_;
   bool start_fault_controller_;
 
-  // first pass flag
-  bool first_pass_;
-
   // gripper stuff
   std::string gripper_joint_name_;
   bool use_internal_bus_gripper_comm_;
@@ -241,6 +250,12 @@ private:
   hardware_interface::CommandInterface::SharedPtr reset_fault_async_success_handle_;
   static constexpr double NO_CMD = std::numeric_limits<double>::quiet_NaN();
 
+  // Send a cyclic frame and return at once. read() of the next cycle takes the reply.
+  void sendCyclicCommand();
+  void requestCyclicFeedback();
+  std::function<void(const k_api::Error &, const k_api::BaseCyclic::Feedback &)> replyCallback(
+    std::uint64_t seq);
+
   void sendTwistCommand();
   void incrementId();
   void sendJointCommands();
@@ -256,6 +271,8 @@ private:
   void checkFirmwareVersion();
   void setSingleLevelServoing();
   void disconnect();
+  // Run a blocking call on the UDP connection. Not for the real-time loop.
+  void callWithUdpReceive(const std::function<void()> & call);
 };
 
 }  // namespace kortex_driver

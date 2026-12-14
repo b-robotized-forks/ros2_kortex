@@ -30,6 +30,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -78,6 +79,7 @@ KortexMultiInterfaceHardware::KortexMultiInterfaceHardware()
     &transport_tcp_,
     [](k_api::KError err) { cout << "_________ callback error _________" << err.toString(); }},
   session_manager_{&router_tcp_},
+  transport_udp_realtime_{false},  // No receive thread: read() reads the socket
   router_udp_realtime_{
     &transport_udp_realtime_,
     [](k_api::KError err) { cout << "_________ callback error _________" << err.toString(); }},
@@ -101,7 +103,6 @@ KortexMultiInterfaceHardware::KortexMultiInterfaceHardware()
   start_twist_controller_(false),
   start_gripper_controller_(false),
   start_fault_controller_(false),
-  first_pass_(true),
   gripper_joint_name_(""),
   use_internal_bus_gripper_comm_(false)
 {
@@ -117,6 +118,13 @@ CallbackReturn KortexMultiInterfaceHardware::on_init(
   }
 
   const auto & info = get_hardware_info();
+  // read(), write() and the reply callbacks must run in the controller manager thread
+  if (info.is_async)
+  {
+    RCLCPP_ERROR(get_logger(), "The Kortex driver must run synchronously: set is_async to false.");
+    return CallbackReturn::ERROR;
+  }
+
   // Returns an empty string for a missing parameter
   const auto get_parameter = [&info](const std::string & name) -> std::string
   {
@@ -208,6 +216,20 @@ CallbackReturn KortexMultiInterfaceHardware::on_init(
 
   gripper_command_max_velocity_ = std::stod(get_parameter("gripper_max_velocity"));
   gripper_command_max_force_ = std::stod(get_parameter("gripper_max_force"));
+
+  // Optional, number of cycles without a reply before read() returns ERROR
+  const std::string max_feedback_age_cycles = get_parameter("max_feedback_age_cycles");
+  if (!max_feedback_age_cycles.empty())
+  {
+    const int value = std::stoi(max_feedback_age_cycles);
+    if (value <= 0)
+    {
+      RCLCPP_ERROR(get_logger(), "Incorrect max_feedback_age_cycles '%d'!", value);
+      return CallbackReturn::ERROR;
+    }
+    max_feedback_age_cycles_ = static_cast<std::uint64_t>(value);
+  }
+  RCLCPP_INFO(get_logger(), "Max feedback age is '%lu' cycles", max_feedback_age_cycles_);
 
   // Connection data, used in on_configure
   robot_ip_ = robot_ip;
@@ -377,7 +399,7 @@ CallbackReturn KortexMultiInterfaceHardware::on_configure(
   // Session manager service wrapper
   RCLCPP_INFO(get_logger(), "Creating session for communication");
   session_manager_.CreateSession(create_session_info_);
-  session_manager_real_time_.CreateSession(create_session_info_);
+  callWithUdpReceive([this]() { session_manager_real_time_.CreateSession(create_session_info_); });
   connected_ = true;
   RCLCPP_INFO(get_logger(), "Session created");
 
@@ -415,6 +437,11 @@ CallbackReturn KortexMultiInterfaceHardware::on_configure(
     disconnect();
     return CallbackReturn::ERROR;
   }
+
+  // First feedback, read() also uses it in the inactive state
+  callWithUdpReceive([this]() { feedback_ = base_cyclic_.RefreshFeedback(); });
+  // Frames of an earlier connection get no reply. Start with age 0.
+  newest_seq_ = sent_seq_;
 
   return CallbackReturn::SUCCESS;
 }
@@ -471,7 +498,7 @@ CallbackReturn KortexMultiInterfaceHardware::on_error(
   start_modes_.clear();
   stop_modes_.clear();
   block_write = false;
-  first_pass_ = true;
+  active_ = false;
 
   // The hardware goes to unconfigured. on_configure connects again.
   return CallbackReturn::SUCCESS;
@@ -532,11 +559,14 @@ void KortexMultiInterfaceHardware::disconnect()
     return;
   }
   // Close API session. Continue on failure, the connection can be broken.
-  for (auto * session_manager : {&session_manager_, &session_manager_real_time_})
+  const std::function<void()> close_sessions[] = {
+    [this]() { session_manager_.CloseSession(); },
+    [this]() { callWithUdpReceive([this]() { session_manager_real_time_.CloseSession(); }); }};
+  for (const auto & close_session : close_sessions)
   {
     try
     {
-      session_manager->CloseSession();
+      close_session();
     }
     catch (const std::exception & ex)
     {
@@ -550,6 +580,33 @@ void KortexMultiInterfaceHardware::disconnect()
   router_udp_realtime_.SetActivationStatus(false);
   transport_udp_realtime_.disconnect();
   connected_ = false;
+}
+
+void KortexMultiInterfaceHardware::callWithUdpReceive(const std::function<void()> & call)
+{
+  // The UDP transport has no receive thread, so a second thread reads the socket until the
+  // call returns
+  std::atomic<bool> done{false};
+  std::thread receiver(
+    [this, &done]()
+    {
+      while (!done)
+      {
+        transport_udp_realtime_.processReceive(1000L);  // 1 ms
+      }
+    });
+  try
+  {
+    call();
+  }
+  catch (...)
+  {
+    done = true;
+    receiver.join();
+    throw;
+  }
+  done = true;
+  receiver.join();
 }
 
 std::vector<hardware_interface::InterfaceDescription>
@@ -794,8 +851,6 @@ return_type KortexMultiInterfaceHardware::perform_command_mode_switch(
     arm_commands_positions_ = arm_positions_;
     std::fill(arm_commands_velocities_.begin(), arm_commands_velocities_.end(), 0.0);
     joint_based_controller_running_ = true;
-    // refresh feedback
-    feedback_ = base_cyclic_.RefreshFeedback();
   }
   if (start_twist_controller_)
   {
@@ -842,7 +897,8 @@ CallbackReturn KortexMultiInterfaceHardware::on_activate(
   base_.SetServoingMode(servoing_mode_hw_);
 
   // first read
-  auto base_feedback = base_cyclic_.RefreshFeedback();
+  k_api::BaseCyclic::Feedback base_feedback;
+  callWithUdpReceive([&]() { base_feedback = base_cyclic_.RefreshFeedback(); });
 
   // Start from an empty command, so the actuator and gripper motor lists do not grow
   // with each activation
@@ -872,7 +928,8 @@ CallbackReturn KortexMultiInterfaceHardware::on_activate(
   gripper_motor_command_->set_force(gripper_force_command_);       // % force
 
   // Send a first frame
-  base_feedback = base_cyclic_.Refresh(base_command_);
+  callWithUdpReceive([&]() { base_feedback = base_cyclic_.Refresh(base_command_); });
+  feedback_ = base_feedback;
   // Set some default values
   for (std::size_t i = 0; i < actuator_count_; i++)
   {
@@ -907,6 +964,11 @@ CallbackReturn KortexMultiInterfaceHardware::on_activate(
   writeStateInterfaces();
   writeCommandInterfaces();
 
+  // Drop the replies to the requests of the inactive state: they are older than feedback_.
+  // This also sets the feedback age to 0.
+  newest_seq_ = sent_seq_;
+  active_ = true;
+
   RCLCPP_INFO(get_logger(), "KortexMultiInterfaceHardware successfully activated!");
   return CallbackReturn::SUCCESS;
 }
@@ -915,6 +977,7 @@ CallbackReturn KortexMultiInterfaceHardware::on_deactivate(
   const rclcpp_lifecycle::State & /* previous_state */)
 {
   RCLCPP_INFO(get_logger(), "Deactivating KortexMultiInterfaceHardware...");
+  active_ = false;
 
   // Set back the servoing mode to Single Level Servoing.
   // The connection stays open until on_cleanup, so the hardware can be activated again.
@@ -928,10 +991,24 @@ CallbackReturn KortexMultiInterfaceHardware::on_deactivate(
 return_type KortexMultiInterfaceHardware::read(
   const rclcpp::Time & /*time*/, const rclcpp::Duration & /*period*/)
 {
-  if (first_pass_)
+  // Take the replies in the socket. processReceive(0) does not wait. The reply callback
+  // counts each reply, so stop when a call brings no new reply.
+  for (int i = 0; i < MAX_REPLIES_PER_READ; ++i)
   {
-    first_pass_ = false;
-    feedback_ = base_cyclic_.RefreshFeedback();
+    const auto replies = replies_;
+    transport_udp_realtime_.processReceive(0L);
+    if (replies_ == replies)
+    {
+      break;
+    }
+  }
+
+  // One frame goes out in each cycle, so the frames without a reply are the age in cycles
+  const std::uint64_t feedback_age = sent_seq_ - newest_seq_;
+  if (feedback_age > max_feedback_age_cycles_)
+  {
+    RCLCPP_ERROR(get_logger(), "No reply from the robot for %lu cycles.", feedback_age);
+    return return_type::ERROR;
   }
 
   // read if robot is faulted
@@ -968,6 +1045,12 @@ return_type KortexMultiInterfaceHardware::read(
   in_fault_ += (feedback_.base().active_state() == k_api::Common::ARMSTATE_SERVOING_READY);
 
   writeStateInterfaces();
+
+  // In the inactive state write() does not run, so request the next feedback here
+  if (!active_)
+  {
+    requestCyclicFeedback();
+  }
   return return_type::OK;
 }
 
@@ -1015,7 +1098,7 @@ return_type KortexMultiInterfaceHardware::write(
 
   if (block_write)
   {
-    feedback_ = base_cyclic_.RefreshFeedback();
+    requestCyclicFeedback();
     return return_type::OK;
   }
 
@@ -1080,7 +1163,7 @@ return_type KortexMultiInterfaceHardware::write(
       sendGripperCommand(
         arm_mode_, gripper_command_position_, gripper_speed_command_, gripper_force_command_);
       // read after write in twist mode
-      feedback_ = base_cyclic_.RefreshFeedback();
+      requestCyclicFeedback();
     }
     else if (
       (arm_mode_ == k_api::Base::ServoingMode::LOW_LEVEL_SERVOING) &&
@@ -1100,14 +1183,14 @@ return_type KortexMultiInterfaceHardware::write(
       else
       {
         // Keep alive mode - no controller active
-        feedback_ = base_cyclic_.RefreshFeedback();
+        requestCyclicFeedback();
         // RCLCPP_DEBUG(get_logger(), "No controller active in LOW_LEVEL_SERVOING mode !");
       }
     }
     else
     {
       // Keep alive mode - no controller active
-      feedback_ = base_cyclic_.RefreshFeedback();
+      requestCyclicFeedback();
       RCLCPP_DEBUG(
         get_logger(),
         "Fault was not recognized on the robot but combination of Control Mode and Active State "
@@ -1118,7 +1201,7 @@ return_type KortexMultiInterfaceHardware::write(
   {
     // this is needed when the robot was faulted
     // so we can internally conclude it is not faulted anymore
-    feedback_ = base_cyclic_.RefreshFeedback();
+    requestCyclicFeedback();
   }
 
   return return_type::OK;
@@ -1147,35 +1230,48 @@ void KortexMultiInterfaceHardware::sendJointCommands()
 
   prepareCommands();
 
-  // send the command to the robot
+  sendCyclicCommand();
+}
+
+void KortexMultiInterfaceHardware::sendCyclicCommand()
+{
   try
   {
-    feedback_ = base_cyclic_.Refresh(base_command_);
+    base_cyclic_.Refresh_callback(base_command_, replyCallback(++sent_seq_));
   }
-  catch (k_api::KDetailedException & ex)
+  catch (const std::exception & ex)
   {
-    feedback_ = base_cyclic_.RefreshFeedback();
-    RCLCPP_ERROR_STREAM(get_logger(), "Kortex exception: " << ex.what());
+    RCLCPP_ERROR_THROTTLE(
+      get_logger(), *get_clock(), 1000, "Could not send the command: %s", ex.what());
+  }
+}
 
-    RCLCPP_ERROR_STREAM(
-      get_logger(), "Error sub-code: " << k_api::SubErrorCodes_Name(
-                      k_api::SubErrorCodes((ex.getErrorInfo().getError().error_sub_code()))));
-  }
-  catch (std::runtime_error & ex_runtime)
+void KortexMultiInterfaceHardware::requestCyclicFeedback()
+{
+  try
   {
-    feedback_ = base_cyclic_.RefreshFeedback();
-    RCLCPP_ERROR_STREAM(get_logger(), "Runtime error: " << ex_runtime.what());
+    base_cyclic_.RefreshFeedback_callback(replyCallback(++sent_seq_));
   }
-  catch (std::future_error & ex_future)
+  catch (const std::exception & ex)
   {
-    feedback_ = base_cyclic_.RefreshFeedback();
-    RCLCPP_ERROR_STREAM(get_logger(), "Future error: " << ex_future.what());
+    RCLCPP_ERROR_THROTTLE(
+      get_logger(), *get_clock(), 1000, "Could not request the feedback: %s", ex.what());
   }
-  catch (std::exception & ex_std)
+}
+
+std::function<void(const k_api::Error &, const k_api::BaseCyclic::Feedback &)>
+KortexMultiInterfaceHardware::replyCallback(std::uint64_t seq)
+{
+  // Runs in read(), in processReceive(). Keep only the newest reply.
+  return [this, seq](const k_api::Error & error, const k_api::BaseCyclic::Feedback & feedback)
   {
-    feedback_ = base_cyclic_.RefreshFeedback();
-    RCLCPP_ERROR_STREAM(get_logger(), "Standard exception: " << ex_std.what());
-  }
+    ++replies_;
+    if (error.error_code() == k_api::ERROR_NONE && seq > newest_seq_)
+    {
+      feedback_ = feedback;
+      newest_seq_ = seq;
+    }
+  };
 }
 
 void KortexMultiInterfaceHardware::incrementId()
