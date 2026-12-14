@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <exception>
 #include <limits>
 #include <memory>
@@ -38,6 +39,8 @@
 
 #include "hardware_interface/types/hardware_interface_type_values.hpp"
 #include "rclcpp/rclcpp.hpp"
+
+#include "version.h"  // NOLINT(build/include_subdir): Kortex API header
 
 namespace
 {
@@ -59,6 +62,12 @@ std::vector<hardware_interface::InterfaceDescription> unlisted_descriptions(
     descriptions.emplace_back(name.substr(0, separator), interface_info);
   }
   return descriptions;
+}
+
+// Major and minor number of a version such as "2.5.2-r.2". Returns false if it cannot be read.
+bool parse_major_minor(const std::string & version, int & major, int & minor)
+{
+  return std::sscanf(version.c_str(), "%d.%d", &major, &minor) == 2;
 }
 }  // namespace
 
@@ -392,6 +401,8 @@ CallbackReturn KortexMultiInterfaceHardware::on_configure(
     }
   }
 
+  checkFirmwareVersion();
+
   std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
   const auto robot_actuator_count = static_cast<std::size_t>(base_.GetActuatorCount().count());
@@ -464,6 +475,46 @@ CallbackReturn KortexMultiInterfaceHardware::on_error(
 
   // The hardware goes to unconfigured. on_configure connects again.
   return CallbackReturn::SUCCESS;
+}
+
+void KortexMultiInterfaceHardware::checkFirmwareVersion()
+{
+  const int api_major = std::stoi(PROJECT_VER_MAJOR);
+  const int api_minor = std::stoi(PROJECT_VER_MINOR);
+  try
+  {
+    const auto versions = base_.GetFirmwareBundleVersions();
+    const auto & firmware = versions.main_bundle_version();
+    RCLCPP_INFO(
+      get_logger(), "Kortex API version is '%s', robot firmware version is '%s'.", PROJECT_VER,
+      firmware.c_str());
+    for (const auto & component : versions.components_versions())
+    {
+      RCLCPP_DEBUG(
+        get_logger(), "Firmware of '%s' (device %u) is '%s'.", component.name().c_str(),
+        component.device_id(), component.version().c_str());
+    }
+
+    int major = 0;
+    int minor = 0;
+    if (!parse_major_minor(firmware, major, minor))
+    {
+      RCLCPP_WARN(
+        get_logger(), "Could not read the robot firmware version '%s'.", firmware.c_str());
+    }
+    else if (major < api_major || (major == api_major && minor < api_minor))
+    {
+      RCLCPP_WARN(
+        get_logger(),
+        "Robot firmware '%s' is older than the Kortex API '%s' of this driver. Update the robot "
+        "to firmware %d.%d.x (Kinova Web App, Upgrade page).",
+        firmware.c_str(), PROJECT_VER, api_major, api_minor);
+    }
+  }
+  catch (const std::exception & ex)
+  {
+    RCLCPP_WARN(get_logger(), "Could not read the robot firmware version: %s", ex.what());
+  }
 }
 
 void KortexMultiInterfaceHardware::setSingleLevelServoing()

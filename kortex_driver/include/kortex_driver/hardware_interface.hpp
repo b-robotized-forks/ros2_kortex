@@ -253,6 +253,7 @@ private:
   void readCommandInterfaces();
   void writeCommandInterfaces();
 
+  void checkFirmwareVersion();
   void setSingleLevelServoing();
   void disconnect();
 };
