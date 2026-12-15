@@ -521,7 +521,7 @@ CallbackReturn KortexMultiInterfaceHardware::on_error(
     start_fault_controller_ = false;
   start_modes_.clear();
   stop_modes_.clear();
-  block_write = false;
+  switch_requests_ = 0;
   active_ = false;
   fault_reset_running_ = false;
 
@@ -799,10 +799,6 @@ return_type KortexMultiInterfaceHardware::prepare_command_mode_switch(
   start_joint_based_controller_ = start_twist_controller_ = start_fault_controller_ =
     start_gripper_controller_ = false;
 
-  // sleep to ensure all outgoing write commands have finished
-  block_write = true;
-  std::this_thread::sleep_for(std::chrono::milliseconds(200));
-
   start_modes_.clear();
   stop_modes_.clear();
 
@@ -979,63 +975,53 @@ return_type KortexMultiInterfaceHardware::prepare_command_mode_switch(
     return hardware_interface::return_type::ERROR;
   }
 
+  // Set the servoing mode here, not in perform_command_mode_switch(), which can run in the RT loop
+  k_api::Base::ServoingMode new_mode = arm_mode_;
+  if (start_joint_based_controller_)
+  {
+    new_mode = k_api::Base::ServoingMode::LOW_LEVEL_SERVOING;
+  }
+  if (start_twist_controller_)
+  {
+    new_mode = k_api::Base::ServoingMode::SINGLE_LEVEL_SERVOING;
+  }
+  if (new_mode != arm_mode_)
+  {
+    // A fault reset or LEAVE_LOW_LEVEL in the worker also sets the servoing mode
+    if (!waitForWorker())
+    {
+      return hardware_interface::return_type::ERROR;
+    }
+    try
+    {
+      auto mode = k_api::Base::ServoingModeInformation();
+      mode.set_servoing_mode(new_mode);
+      base_.SetServoingMode(mode);
+    }
+    catch (const std::exception & ex)
+    {
+      RCLCPP_ERROR(get_logger(), "Could not set the servoing mode: %s", ex.what());
+      return hardware_interface::return_type::ERROR;
+    }
+  }
+
   return ret_val;
 }
 
 return_type KortexMultiInterfaceHardware::perform_command_mode_switch(
   const vector<std::string> & /*start_interfaces*/, const vector<std::string> & /*stop_interfaces*/)
 {
-  hardware_interface::return_type ret_val = hardware_interface::return_type::OK;
-
-  if (stop_joint_based_controller_)
-  {
-    joint_based_controller_running_ = false;
-    arm_commands_positions_ = arm_positions_;
-    std::fill(arm_commands_velocities_.begin(), arm_commands_velocities_.end(), 0.0);
-  }
-  if (stop_twist_controller_)
-  {
-    twist_controller_running_ = false;
-    twist_commands_ = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-  }
-  if (stop_gripper_controller_)
-  {
-    gripper_controller_running_ = false;
-    gripper_command_position_ = gripper_position_;
-  }
-  if (stop_fault_controller_)
-  {
-    fault_controller_running_ = false;
-  }
-
-  if (start_joint_based_controller_)
-  {
-    servoing_mode_hw_.set_servoing_mode(k_api::Base::ServoingMode::LOW_LEVEL_SERVOING);
-    base_.SetServoingMode(servoing_mode_hw_);
-    arm_mode_ = k_api::Base::ServoingMode::LOW_LEVEL_SERVOING;
-    twist_controller_running_ = false;
-    arm_commands_positions_ = arm_positions_;
-    std::fill(arm_commands_velocities_.begin(), arm_commands_velocities_.end(), 0.0);
-    joint_based_controller_running_ = true;
-  }
-  if (start_twist_controller_)
-  {
-    servoing_mode_hw_.set_servoing_mode(k_api::Base::ServoingMode::SINGLE_LEVEL_SERVOING);
-    base_.SetServoingMode(servoing_mode_hw_);
-    arm_mode_ = k_api::Base::ServoingMode::SINGLE_LEVEL_SERVOING;
-    joint_based_controller_running_ = false;
-    twist_commands_ = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-    twist_controller_running_ = true;
-  }
-  if (start_gripper_controller_)
-  {
-    gripper_command_position_ = gripper_position_;
-    gripper_controller_running_ = true;
-  }
-  if (start_fault_controller_)
-  {
-    fault_controller_running_ = true;
-  }
+  // No robot call and no shared data here: read() applies the switch in the RT loop
+  std::uint32_t requests = 0;
+  requests |= stop_joint_based_controller_ ? STOP_JOINT : 0u;
+  requests |= stop_twist_controller_ ? STOP_TWIST : 0u;
+  requests |= stop_gripper_controller_ ? STOP_GRIPPER : 0u;
+  requests |= stop_fault_controller_ ? STOP_FAULT : 0u;
+  requests |= start_joint_based_controller_ ? START_JOINT : 0u;
+  requests |= start_twist_controller_ ? START_TWIST : 0u;
+  requests |= start_gripper_controller_ ? START_GRIPPER : 0u;
+  requests |= start_fault_controller_ ? START_FAULT : 0u;
+  switch_requests_.fetch_or(requests);
 
   // reset auxiliary switching booleans
   stop_joint_based_controller_ = stop_twist_controller_ = stop_fault_controller_ =
@@ -1046,10 +1032,59 @@ return_type KortexMultiInterfaceHardware::perform_command_mode_switch(
   start_modes_.clear();
   stop_modes_.clear();
 
-  writeCommandInterfaces();
-  block_write = false;
+  return return_type::OK;
+}
 
-  return ret_val;
+void KortexMultiInterfaceHardware::applySwitch(std::uint32_t requests)
+{
+  // Stop first, then start. prepare_command_mode_switch() has set the servoing mode.
+  if (requests & STOP_JOINT)
+  {
+    joint_based_controller_running_ = false;
+    arm_commands_positions_ = arm_positions_;
+    std::fill(arm_commands_velocities_.begin(), arm_commands_velocities_.end(), 0.0);
+  }
+  if (requests & STOP_TWIST)
+  {
+    twist_controller_running_ = false;
+    twist_commands_ = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+  }
+  if (requests & STOP_GRIPPER)
+  {
+    gripper_controller_running_ = false;
+    gripper_command_position_ = gripper_position_;
+  }
+  if (requests & STOP_FAULT)
+  {
+    fault_controller_running_ = false;
+  }
+
+  if (requests & START_JOINT)
+  {
+    arm_mode_ = k_api::Base::ServoingMode::LOW_LEVEL_SERVOING;
+    twist_controller_running_ = false;
+    arm_commands_positions_ = arm_positions_;
+    std::fill(arm_commands_velocities_.begin(), arm_commands_velocities_.end(), 0.0);
+    joint_based_controller_running_ = true;
+  }
+  if (requests & START_TWIST)
+  {
+    arm_mode_ = k_api::Base::ServoingMode::SINGLE_LEVEL_SERVOING;
+    joint_based_controller_running_ = false;
+    twist_commands_ = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    twist_controller_running_ = true;
+  }
+  if (requests & START_GRIPPER)
+  {
+    gripper_command_position_ = gripper_position_;
+    gripper_controller_running_ = true;
+  }
+  if (requests & START_FAULT)
+  {
+    fault_controller_running_ = true;
+  }
+
+  writeCommandInterfaces();
 }
 
 CallbackReturn KortexMultiInterfaceHardware::on_activate(
@@ -1224,6 +1259,13 @@ return_type KortexMultiInterfaceHardware::read(
 
   writeStateInterfaces();
 
+  // Apply a controller switch with the measured position from this cycle
+  const std::uint32_t switch_requests = switch_requests_.exchange(0);
+  if (switch_requests != 0)
+  {
+    applySwitch(switch_requests);
+  }
+
   // In the inactive state write() does not run, so request the next feedback here
   if (!active_)
   {
@@ -1274,18 +1316,12 @@ return_type KortexMultiInterfaceHardware::write(
 {
   readCommandInterfaces();
 
-  if (block_write)
-  {
-    requestCyclicFeedback();
-    return return_type::OK;
-  }
-
   // Fault reset: the worker makes the TCP calls, the result goes to the controller when ready
   if (!std::isnan(reset_fault_cmd_) && fault_controller_running_ && !fault_reset_running_)
   {
     reset_fault_cmd_ = NO_CMD;
     set_command(reset_fault_cmd_handle_, reset_fault_cmd_, false);
-    fault_reset_mode_ = arm_mode_;
+    fault_reset_mode_ = arm_mode_.load();
     fault_reset_result_ = NO_CMD;
     fault_reset_running_ = true;
     requestWorker(FAULT_RESET);

@@ -218,8 +218,9 @@ private:
   double gripper_speed_command_ = 0.0;
 
   rclcpp::Time controller_switch_time_;
-  std::atomic<bool> block_write = false;
-  k_api::Base::ServoingMode arm_mode_;
+  // Read in prepare_command_mode_switch(), written in the RT loop
+  std::atomic<k_api::Base::ServoingMode> arm_mode_ =
+    k_api::Base::ServoingMode::SINGLE_LEVEL_SERVOING;
 
   // Enum defining at which control level we are
   // Dumb way of maintaining the command_interface type per joint.
@@ -256,6 +257,21 @@ private:
   bool start_twist_controller_;
   bool start_gripper_controller_;
   bool start_fault_controller_;
+  // The CM can call perform_command_mode_switch() beside read() and write(), so perform sets
+  // these bits and read() applies them in the RT loop
+  enum SwitchRequest : std::uint32_t
+  {
+    STOP_JOINT = 1u << 0,
+    STOP_TWIST = 1u << 1,
+    STOP_GRIPPER = 1u << 2,
+    STOP_FAULT = 1u << 3,
+    START_JOINT = 1u << 4,
+    START_TWIST = 1u << 5,
+    START_GRIPPER = 1u << 6,
+    START_FAULT = 1u << 7,
+  };
+  std::atomic<std::uint32_t> switch_requests_ = 0;
+  void applySwitch(std::uint32_t requests);
 
   // gripper stuff
   std::string gripper_joint_name_;
