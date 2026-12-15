@@ -149,19 +149,23 @@ bool parse_major_minor(const std::string & version, int & major, int & minor)
 
 namespace kortex_driver
 {
+KortexMultiInterfaceHardware::KortexConnection::KortexConnection()
+: router_tcp{
+    &transport_tcp,
+    [](k_api::KError err) { cout << "_________ callback error _________" << err.toString(); }},
+  session_manager{&router_tcp},
+  transport_udp{false},  // No receive thread: read() reads the socket
+  router_udp{
+    &transport_udp,
+    [](k_api::KError err) { cout << "_________ callback error _________" << err.toString(); }},
+  session_manager_udp{&router_udp},
+  base{&router_tcp},
+  base_cyclic{&router_udp}
+{
+}
+
 KortexMultiInterfaceHardware::KortexMultiInterfaceHardware()
-: router_tcp_{
-    &transport_tcp_,
-    [](k_api::KError err) { cout << "_________ callback error _________" << err.toString(); }},
-  session_manager_{&router_tcp_},
-  transport_udp_realtime_{false},  // No receive thread: read() reads the socket
-  router_udp_realtime_{
-    &transport_udp_realtime_,
-    [](k_api::KError err) { cout << "_________ callback error _________" << err.toString(); }},
-  session_manager_real_time_{&router_udp_realtime_},
-  k_api_twist_(nullptr),
-  base_{&router_tcp_},
-  base_cyclic_{&router_udp_realtime_},
+: k_api_twist_(nullptr),
   gripper_motor_command_(nullptr),
   gripper_command_max_velocity_(100.0),
   gripper_command_max_force_(100.0),
@@ -516,36 +520,49 @@ CallbackReturn KortexMultiInterfaceHardware::on_configure(
 
   RCLCPP_INFO_STREAM(get_logger(), "Connecting to robot at " << robot_ip_);
 
+  // The connection steps throw on failure. Close what is open, so the next configure starts clean.
+  try
+  {
+    return connect();
+  }
+  catch (const std::exception & ex)
+  {
+    RCLCPP_ERROR(get_logger(), "Could not connect to the robot: %s", ex.what());
+    disconnect();
+    return CallbackReturn::ERROR;
+  }
+}
+
+CallbackReturn KortexMultiInterfaceHardware::connect()
+{
+  kortex_ = std::make_unique<KortexConnection>();
   {
     // connect() and CreateSession() start the Kortex threads, which copy these settings. The guard
     // restores this thread, which belongs to the controller manager, at the end of the block.
     const ScopedThreadSettings kortex_thread_settings(
       get_logger(), kortex_threads_priority_, kortex_threads_cpus_, "kortex_io");
 
-    // connections
-    router_tcp_.SetActivationStatus(true);
-    router_udp_realtime_.SetActivationStatus(true);
-    transport_tcp_.connect(robot_ip_, port_);
-    transport_udp_realtime_.connect(robot_ip_, port_realtime_);
+    kortex_->transport_tcp.connect(robot_ip_, port_);
+    kortex_->transport_udp.connect(robot_ip_, port_realtime_);
 
     // Session manager service wrapper
     RCLCPP_INFO(get_logger(), "Creating session for communication");
-    session_manager_.CreateSession(create_session_info_);
+    kortex_->session_manager.CreateSession(create_session_info_);
+    connected_ = true;
     callWithUdpReceive([this]()
-                       { session_manager_real_time_.CreateSession(create_session_info_); });
+                       { kortex_->session_manager_udp.CreateSession(create_session_info_); });
   }
-  connected_ = true;
   RCLCPP_INFO(get_logger(), "Session created");
 
   // reset faults, stay in single level servoing until on_activate
   {
     servoing_mode_hw_.set_servoing_mode(Kinova::Api::Base::SINGLE_LEVEL_SERVOING);
-    base_.SetServoingMode(servoing_mode_hw_);
+    kortex_->base.SetServoingMode(servoing_mode_hw_);
     arm_mode_ = Kinova::Api::Base::SINGLE_LEVEL_SERVOING;
 
     try
     {
-      base_.ClearFaults();
+      kortex_->base.ClearFaults();
     }
     catch (k_api::KDetailedException & ex)
     {
@@ -561,7 +578,8 @@ CallbackReturn KortexMultiInterfaceHardware::on_configure(
 
   std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
-  const auto robot_actuator_count = static_cast<std::size_t>(base_.GetActuatorCount().count());
+  const auto robot_actuator_count =
+    static_cast<std::size_t>(kortex_->base.GetActuatorCount().count());
   RCLCPP_INFO(get_logger(), "Actuator count reported by robot is '%lu'", robot_actuator_count);
   if (robot_actuator_count != actuator_count_)
   {
@@ -573,7 +591,7 @@ CallbackReturn KortexMultiInterfaceHardware::on_configure(
   }
 
   // First feedback, read() also uses it in the inactive state
-  callWithUdpReceive([this]() { feedback_ = base_cyclic_.RefreshFeedback(); });
+  callWithUdpReceive([this]() { feedback_ = kortex_->base_cyclic.RefreshFeedback(); });
   // Frames of an earlier connection get no reply. Start with age 0.
   newest_seq_ = sent_seq_;
 
@@ -646,7 +664,7 @@ void KortexMultiInterfaceHardware::checkFirmwareVersion()
   const int api_minor = std::stoi(PROJECT_VER_MINOR);
   try
   {
-    const auto versions = base_.GetFirmwareBundleVersions();
+    const auto versions = kortex_->base.GetFirmwareBundleVersions();
     const auto & firmware = versions.main_bundle_version();
     RCLCPP_INFO(
       get_logger(), "Kortex API version is '%s', robot firmware version is '%s'.", PROJECT_VER,
@@ -684,7 +702,7 @@ void KortexMultiInterfaceHardware::setSingleLevelServoing()
 {
   auto servoing_mode = k_api::Base::ServoingModeInformation();
   servoing_mode.set_servoing_mode(k_api::Base::ServoingMode::SINGLE_LEVEL_SERVOING);
-  base_.SetServoingMode(servoing_mode, 0, {false, 0, 1000});
+  kortex_->base.SetServoingMode(servoing_mode, 0, {false, 0, 1000});
 }
 
 void KortexMultiInterfaceHardware::requestWorker(std::uint32_t requests)
@@ -771,19 +789,19 @@ void KortexMultiInterfaceHardware::resetFault(k_api::Base::ServoingMode servoing
   {
     auto mode = k_api::Base::ServoingModeInformation();
     mode.set_servoing_mode(k_api::Base::ServoingMode::SINGLE_LEVEL_SERVOING);
-    base_.SetServoingMode(mode);
+    kortex_->base.SetServoingMode(mode);
     // apply emergency stop - twice to make it sure as calling it once appeared to be unreliable
     // (detected by testing)
-    base_.ApplyEmergencyStop(0, {false, 0, 100});
-    base_.ApplyEmergencyStop(0, {false, 0, 100});
-    base_.ClearFaults();
+    kortex_->base.ApplyEmergencyStop(0, {false, 0, 100});
+    kortex_->base.ApplyEmergencyStop(0, {false, 0, 100});
+    kortex_->base.ClearFaults();
     // back to original servoing mode
     if (
       servoing_mode == k_api::Base::ServoingMode::SINGLE_LEVEL_SERVOING ||
       servoing_mode == k_api::Base::ServoingMode::LOW_LEVEL_SERVOING)
     {
       mode.set_servoing_mode(servoing_mode);
-      base_.SetServoingMode(mode);
+      kortex_->base.SetServoingMode(mode);
     }
     result = 1.0;
   }
@@ -820,7 +838,7 @@ void KortexMultiInterfaceHardware::sendGripperTarget()
   finger->set_value(static_cast<float>(target));
   try
   {
-    base_.SendGripperCommand(gripper_command);
+    kortex_->base.SendGripperCommand(gripper_command);
     gripper_target_sent_ = target;
   }
   catch (const std::exception & ex)
@@ -831,31 +849,34 @@ void KortexMultiInterfaceHardware::sendGripperTarget()
 
 void KortexMultiInterfaceHardware::disconnect()
 {
-  if (!connected_)
+  if (!kortex_)
   {
     return;
   }
-  // Close API session. Continue on failure, the connection can be broken.
-  const std::function<void()> close_sessions[] = {
-    [this]() { session_manager_.CloseSession(); },
-    [this]() { callWithUdpReceive([this]() { session_manager_real_time_.CloseSession(); }); }};
-  for (const auto & close_session : close_sessions)
+  if (connected_)
   {
-    try
+    // Close API session. Continue on failure, the connection can be broken.
+    const std::function<void()> close_sessions[] = {
+      [this]() { kortex_->session_manager.CloseSession(); },
+      [this]() { callWithUdpReceive([this]() { kortex_->session_manager_udp.CloseSession(); }); }};
+    for (const auto & close_session : close_sessions)
     {
-      close_session();
-    }
-    catch (const std::exception & ex)
-    {
-      RCLCPP_ERROR(get_logger(), "Could not close the session: %s", ex.what());
+      try
+      {
+        close_session();
+      }
+      catch (const std::exception & ex)
+      {
+        RCLCPP_ERROR(get_logger(), "Could not close the session: %s", ex.what());
+      }
     }
   }
 
-  // Deactivate the router and cleanly disconnect from the transport object
-  router_tcp_.SetActivationStatus(false);
-  transport_tcp_.disconnect();
-  router_udp_realtime_.SetActivationStatus(false);
-  transport_udp_realtime_.disconnect();
+  // Do not call RouterClient::SetActivationStatus(false): it clears the message callback of the
+  // transport, and a frame that arrives before the receive thread stops then crashes the process.
+  kortex_->transport_tcp.disconnect();
+  kortex_->transport_udp.disconnect();
+  kortex_.reset();
   connected_ = false;
 }
 
@@ -869,7 +890,7 @@ void KortexMultiInterfaceHardware::callWithUdpReceive(const std::function<void()
     {
       while (!done)
       {
-        transport_udp_realtime_.processReceive(1000L);  // 1 ms
+        kortex_->transport_udp.processReceive(1000L);  // 1 ms
       }
     });
   try
@@ -1107,7 +1128,7 @@ return_type KortexMultiInterfaceHardware::prepare_command_mode_switch(
     {
       auto mode = k_api::Base::ServoingModeInformation();
       mode.set_servoing_mode(new_mode);
-      base_.SetServoingMode(mode);
+      kortex_->base.SetServoingMode(mode);
     }
     catch (const std::exception & ex)
     {
@@ -1216,11 +1237,11 @@ CallbackReturn KortexMultiInterfaceHardware::on_activate(
   // low level servoing on activation
   servoing_mode_hw_.set_servoing_mode(Kinova::Api::Base::LOW_LEVEL_SERVOING);
   arm_mode_ = Kinova::Api::Base::LOW_LEVEL_SERVOING;
-  base_.SetServoingMode(servoing_mode_hw_);
+  kortex_->base.SetServoingMode(servoing_mode_hw_);
 
   // first read
   k_api::BaseCyclic::Feedback base_feedback;
-  callWithUdpReceive([&]() { base_feedback = base_cyclic_.RefreshFeedback(); });
+  callWithUdpReceive([&]() { base_feedback = kortex_->base_cyclic.RefreshFeedback(); });
 
   // Start from an empty command, so the actuator and gripper motor lists do not grow
   // with each activation
@@ -1250,7 +1271,7 @@ CallbackReturn KortexMultiInterfaceHardware::on_activate(
   gripper_motor_command_->set_force(gripper_force_command_);       // % force
 
   // Send a first frame
-  callWithUdpReceive([&]() { base_feedback = base_cyclic_.Refresh(base_command_); });
+  callWithUdpReceive([&]() { base_feedback = kortex_->base_cyclic.Refresh(base_command_); });
   feedback_ = base_feedback;
   // Set some default values
   for (std::size_t i = 0; i < actuator_count_; i++)
@@ -1320,7 +1341,7 @@ return_type KortexMultiInterfaceHardware::read(
   for (int i = 0; i < MAX_REPLIES_PER_READ; ++i)
   {
     const auto replies = replies_;
-    transport_udp_realtime_.processReceive(0L);
+    kortex_->transport_udp.processReceive(0L);
     if (replies_ == replies)
     {
       break;
@@ -1545,7 +1566,7 @@ void KortexMultiInterfaceHardware::sendCyclicCommand()
 {
   try
   {
-    base_cyclic_.Refresh_callback(base_command_, replyCallback(++sent_seq_));
+    kortex_->base_cyclic.Refresh_callback(base_command_, replyCallback(++sent_seq_));
   }
   catch (const std::exception & ex)
   {
@@ -1558,7 +1579,7 @@ void KortexMultiInterfaceHardware::requestCyclicFeedback()
 {
   try
   {
-    base_cyclic_.RefreshFeedback_callback(replyCallback(++sent_seq_));
+    kortex_->base_cyclic.RefreshFeedback_callback(replyCallback(++sent_seq_));
   }
   catch (const std::exception & ex)
   {
@@ -1624,7 +1645,7 @@ void KortexMultiInterfaceHardware::sendTwistCommand()
   k_api_twist_->set_angular_x(static_cast<float>(twist_commands_[3]));
   k_api_twist_->set_angular_y(static_cast<float>(twist_commands_[4]));
   k_api_twist_->set_angular_z(static_cast<float>(twist_commands_[5]));
-  base_.SendTwistCommand(k_api_twist_command_);
+  kortex_->base.SendTwistCommand(k_api_twist_command_);
 }
 
 }  // namespace kortex_driver

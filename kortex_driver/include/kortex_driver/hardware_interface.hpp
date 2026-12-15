@@ -142,20 +142,28 @@ private:
   k_api::Session::CreateSessionInfo create_session_info_;
   bool connected_ = false;
 
-  k_api::TransportClientTcp transport_tcp_;
-  k_api::RouterClient router_tcp_;
-  k_api::SessionManager session_manager_;
-  k_api::TransportClientUdp transport_udp_realtime_;
-  k_api::RouterClient router_udp_realtime_;
-  k_api::SessionManager session_manager_real_time_;
+  // Kortex API objects of one connection. A TransportClientTcp cannot connect a second time, so
+  // on_configure() creates new objects for each connection. Members are destroyed in reverse order.
+  struct KortexConnection
+  {
+    KortexConnection();
+
+    k_api::TransportClientTcp transport_tcp;
+    k_api::RouterClient router_tcp;
+    k_api::SessionManager session_manager;
+    k_api::TransportClientUdp transport_udp;
+    k_api::RouterClient router_udp;
+    k_api::SessionManager session_manager_udp;
+    k_api::Base::BaseClient base;
+    k_api::BaseCyclic::BaseCyclicClient base_cyclic;
+  };
+  std::unique_ptr<KortexConnection> kortex_;
 
   // twist temporary command
   Kinova::Api::Base::Twist * k_api_twist_;
   k_api::Base::TwistCommand k_api_twist_command_;
 
   // Control of the robot arm itself
-  k_api::Base::BaseClient base_;
-  k_api::BaseCyclic::BaseCyclicClient base_cyclic_;
   k_api::BaseCyclic::Command base_command_;
   std::size_t actuator_count_;
   // Newest reply of the robot. The reply callback writes it in read().
@@ -320,6 +328,9 @@ private:
 
   void checkFirmwareVersion();
   void setSingleLevelServoing();
+  // Create the Kortex objects, connect and prepare the robot. Throws on a failed Kortex call.
+  CallbackReturn connect();
+  // Close the sessions and the transports, then destroy the Kortex objects
   void disconnect();
   // Run a blocking call on the UDP connection. Not for the real-time loop.
   void callWithUdpReceive(const std::function<void()> & call);
