@@ -26,6 +26,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -82,6 +83,48 @@ enum class StopStartInterface
   START_GRIPPER,
   START_FAULT_CTRL,
 };
+
+/// Test command interfaces "kortex_test/<name>". NaN means off.
+enum TestCommand : std::size_t
+{
+  INJECT_ARM_STATE,       // overrides the arm state in the feedback (k_api::Common::ArmState)
+  INJECT_ACTUATOR_FAULT,  // overrides fault_bank_a of the first actuator
+  INJECT_BASE_FAULT,      // overrides fault_bank_a of the base
+  INJECT_UDP_EXCEPTION,   // next N cyclic (UDP) frames are not sent; armed when the value changes
+  INJECT_UDP_DELAY_US,    // busy wait before each cyclic (UDP) frame
+  INJECT_TCP_EXCEPTION,   // next N TCP calls throw; armed when the value changes
+  INJECT_PREPARE_ERROR,   // prepare_command_mode_switch returns ERROR when > 0
+  TEST_COMMAND_COUNT
+};
+
+/// Test state interfaces "kortex_test/<name>".
+enum TestState : std::size_t
+{
+  CYCLE_COUNT,        // number of read() calls
+  WRITE_BRANCH,       // WriteBranch taken by the last write()
+  ARM_STATE,          // arm state in the feedback, after injection
+  SERVOING_MODE,      // servoing mode the driver uses (k_api::Base::ServoingMode)
+  FEEDBACK_AGE,       // frames sent since the newest reply, in cycles
+  CAUGHT_EXCEPTIONS,  // exceptions caught and not reported to the controller manager
+  INJECT_CYCLE,       // cycle in which the last change of a test command was seen
+  REACT_CYCLE,        // first cycle after INJECT_CYCLE with a new write branch or caught exception
+  TEST_STATE_COUNT
+};
+
+/// Branches of write(), reported in the WRITE_BRANCH test state.
+enum class WriteBranch : std::uint8_t
+{
+  NONE = 0,
+  // 1 was BLOCK_WRITE, removed with the blocking mode switch
+  TWIST = 2,
+  SINGLE_LEVEL_IDLE = 3,
+  JOINT = 4,
+  LOW_LEVEL_IDLE = 5,
+  UNSUPPORTED_STATE = 6,
+  IN_FAULT = 7,
+  FAULT_RESET = 8,  // the worker resets the faults: write() sends only feedback requests
+};
+
 class KortexMultiInterfaceHardware : public hardware_interface::SystemInterface
 {
 public:
@@ -349,6 +392,28 @@ private:
   // Worker jobs
   void resetFault(k_api::Base::ServoingMode servoing_mode);
   void sendGripperTarget();
+
+  // Test interfaces for fault injection and diagnostics, exported only when the hardware
+  // parameter "use_test_interfaces" is true. They are not in the URDF: exported as unlisted.
+  bool use_test_interfaces_ = false;
+  std::array<double, TEST_COMMAND_COUNT> test_commands_;
+  std::array<double, TEST_COMMAND_COUNT> test_commands_last_;
+  std::array<double, TEST_STATE_COUNT> test_states_;
+  int remaining_udp_exceptions_ = 0;                  // Real-time loop only
+  std::atomic<int> remaining_tcp_exceptions_ = 0;     // TCP calls also run in the worker
+  std::atomic<std::uint64_t> caught_exceptions_ = 0;  // Counted in the RT loop and the worker
+  WriteBranch branch_at_injection_ = WriteBranch::NONE;
+  double caught_exceptions_at_injection_ = 0.0;
+
+  /// Detect changed test commands and override the feedback with the injected values.
+  void applyTestInjection();
+  /// Busy wait or throw before a cyclic (UDP) frame, if injected.
+  void injectUdpFault();
+  /// Throw before a TCP call, if injected.
+  void injectTcpFault();
+  void setWriteBranch(WriteBranch branch);
+  /// Set REACT_CYCLE when the write branch or the caught exceptions changed after an injection.
+  void checkTestReaction();
 };
 
 }  // namespace kortex_driver

@@ -26,6 +26,7 @@
 #include <sched.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -137,6 +138,16 @@ std::vector<hardware_interface::InterfaceDescription> unlisted_descriptions(
   }
   return descriptions;
 }
+
+constexpr char TEST_PREFIX[] = "kortex_test";
+constexpr std::array<const char *, kortex_driver::TEST_COMMAND_COUNT> TEST_COMMAND_NAMES = {
+  "inject_arm_state",    "inject_actuator_fault", "inject_base_fault",   "inject_udp_exception",
+  "inject_udp_delay_us", "inject_tcp_exception",  "inject_prepare_error"};
+constexpr std::array<const char *, kortex_driver::TEST_STATE_COUNT> TEST_STATE_NAMES = {
+  "cycle_count",  "write_branch",      "arm_state",    "servoing_mode",
+  "feedback_age", "caught_exceptions", "inject_cycle", "react_cycle"};
+
+bool isSameValue(double a, double b) { return (std::isnan(a) && std::isnan(b)) || a == b; }
 
 // Major and minor number of a version such as "2.5.2-r.2". Returns false if it cannot be read.
 bool parse_major_minor(const std::string & version, int & major, int & minor)
@@ -451,6 +462,30 @@ CallbackReturn KortexMultiInterfaceHardware::on_init(
   command_values_.emplace_back("reset_fault/command", &reset_fault_cmd_);
   command_values_.emplace_back("reset_fault/async_success", &reset_fault_async_success_);
 
+  // Test interfaces for fault injection and diagnostics
+  const std::string use_test_interfaces = get_parameter("use_test_interfaces");
+  use_test_interfaces_ = (use_test_interfaces == "true") || (use_test_interfaces == "True");
+  test_commands_.fill(std::numeric_limits<double>::quiet_NaN());
+  test_commands_last_.fill(std::numeric_limits<double>::quiet_NaN());
+  test_states_.fill(0.0);
+  test_states_[INJECT_CYCLE] = std::numeric_limits<double>::quiet_NaN();
+  test_states_[REACT_CYCLE] = std::numeric_limits<double>::quiet_NaN();
+  if (use_test_interfaces_)
+  {
+    RCLCPP_WARN(
+      get_logger(), "Test interfaces for fault injection are enabled. Do not use in production!");
+    for (std::size_t i = 0; i < TEST_STATE_COUNT; ++i)
+    {
+      state_values_.emplace_back(
+        std::string(TEST_PREFIX) + "/" + TEST_STATE_NAMES[i], &test_states_[i]);
+    }
+    for (std::size_t i = 0; i < TEST_COMMAND_COUNT; ++i)
+    {
+      command_values_.emplace_back(
+        std::string(TEST_PREFIX) + "/" + TEST_COMMAND_NAMES[i], &test_commands_[i]);
+    }
+  }
+
   for (const hardware_interface::ComponentInfo & joint : get_hardware_info().joints)
   {
     if (!(joint.command_interfaces[0].name == hardware_interface::HW_IF_POSITION ||
@@ -703,6 +738,7 @@ void KortexMultiInterfaceHardware::setSingleLevelServoing()
 {
   auto servoing_mode = k_api::Base::ServoingModeInformation();
   servoing_mode.set_servoing_mode(k_api::Base::ServoingMode::SINGLE_LEVEL_SERVOING);
+  injectTcpFault();
   kortex_->base.SetServoingMode(servoing_mode, 0, {false, 0, 1000});
 }
 
@@ -765,6 +801,7 @@ void KortexMultiInterfaceHardware::runWorker()
       }
       catch (const std::exception & ex)
       {
+        ++caught_exceptions_;
         RCLCPP_ERROR(get_logger(), "Could not set single level servoing: %s", ex.what());
       }
     }
@@ -790,6 +827,7 @@ void KortexMultiInterfaceHardware::resetFault(k_api::Base::ServoingMode servoing
   {
     auto mode = k_api::Base::ServoingModeInformation();
     mode.set_servoing_mode(k_api::Base::ServoingMode::SINGLE_LEVEL_SERVOING);
+    injectTcpFault();
     kortex_->base.SetServoingMode(mode);
     // apply emergency stop - twice to make it sure as calling it once appeared to be unreliable
     // (detected by testing)
@@ -821,6 +859,10 @@ void KortexMultiInterfaceHardware::resetFault(k_api::Base::ServoingMode servoing
   {
     RCLCPP_ERROR(get_logger(), "Fault reset failed.");
   }
+  if (result == 0.0)
+  {
+    ++caught_exceptions_;
+  }
   fault_reset_result_ = result;
 }
 
@@ -839,11 +881,13 @@ void KortexMultiInterfaceHardware::sendGripperTarget()
   finger->set_value(static_cast<float>(target));
   try
   {
+    injectTcpFault();
     kortex_->base.SendGripperCommand(gripper_command);
     gripper_target_sent_ = target;
   }
   catch (const std::exception & ex)
   {
+    ++caught_exceptions_;
     RCLCPP_ERROR(get_logger(), "Could not send the gripper command: %s", ex.what());
   }
 }
@@ -1094,6 +1138,12 @@ return_type KortexMultiInterfaceHardware::prepare_command_mode_switch(
     start_fault_controller_ = true;
   }
 
+  if (use_test_interfaces_ && test_commands_[INJECT_PREPARE_ERROR] > 0.0)
+  {
+    RCLCPP_WARN(get_logger(), "Injected error in prepare_command_mode_switch.");
+    return hardware_interface::return_type::ERROR;
+  }
+
   // handle exclusiveness between twist and joint based controller
   if (twist_controller_running_ && start_joint_based_controller_ && !stop_twist_controller_)
   {
@@ -1129,6 +1179,7 @@ return_type KortexMultiInterfaceHardware::prepare_command_mode_switch(
     {
       auto mode = k_api::Base::ServoingModeInformation();
       mode.set_servoing_mode(new_mode);
+      injectTcpFault();
       kortex_->base.SetServoingMode(mode);
     }
     catch (const std::exception & ex)
@@ -1242,6 +1293,7 @@ CallbackReturn KortexMultiInterfaceHardware::on_activate(
   // low level servoing on activation
   servoing_mode_hw_.set_servoing_mode(Kinova::Api::Base::LOW_LEVEL_SERVOING);
   arm_mode_ = Kinova::Api::Base::LOW_LEVEL_SERVOING;
+  injectTcpFault();
   kortex_->base.SetServoingMode(servoing_mode_hw_);
 
   // first read
@@ -1356,13 +1408,18 @@ return_type KortexMultiInterfaceHardware::read(
     }
   }
 
+  test_states_[CYCLE_COUNT] += 1.0;
+
   // One frame goes out in each cycle, so the frames without a reply are the age in cycles
   const std::uint64_t feedback_age = sent_seq_ - newest_seq_;
+  test_states_[FEEDBACK_AGE] = static_cast<double>(feedback_age);
   if (feedback_age > max_feedback_age_cycles_)
   {
     RCLCPP_ERROR(get_logger(), "No reply from the robot for %lu cycles.", feedback_age);
     return return_type::ERROR;
   }
+
+  applyTestInjection();
 
   // read if robot is faulted
   in_fault_ = (feedback_.base().active_state() == Kinova::Api::Common::ArmState::ARMSTATE_IN_FAULT);
@@ -1396,6 +1453,10 @@ return_type KortexMultiInterfaceHardware::read(
 
   // add mode that can't be easily reached
   in_fault_ += (feedback_.base().active_state() == k_api::Common::ARMSTATE_SERVOING_READY);
+
+  test_states_[ARM_STATE] = static_cast<double>(feedback_.base().active_state());
+  test_states_[SERVOING_MODE] = static_cast<double>(arm_mode_.load());
+  test_states_[CAUGHT_EXCEPTIONS] = static_cast<double>(caught_exceptions_.load());
 
   writeStateInterfaces();
 
@@ -1493,7 +1554,9 @@ return_type KortexMultiInterfaceHardware::write(
     if (std::isnan(result))
     {
       // The base is in single level during the reset: send no commands
+      setWriteBranch(WriteBranch::FAULT_RESET);
       requestCyclicFeedback();
+      checkTestReaction();
       return return_type::OK;
     }
     reset_fault_async_success_ = result;
@@ -1508,11 +1571,13 @@ return_type KortexMultiInterfaceHardware::write(
       // Twist controller active
       if (twist_controller_running_)
       {
+        setWriteBranch(WriteBranch::TWIST);
         // Twist mode is not real-time compatible for now: SendTwistCommand is a blocking TCP call.
         sendTwistCommand();
       }
       else
       {
+        setWriteBranch(WriteBranch::SINGLE_LEVEL_IDLE);
         // Keep alive mode - no controller active
         RCLCPP_DEBUG(get_logger(), "No controller active in SINGLE_LEVEL_SERVOING mode!");
       }
@@ -1535,6 +1600,7 @@ return_type KortexMultiInterfaceHardware::write(
 
       if (joint_based_controller_running_)
       {
+        setWriteBranch(WriteBranch::JOINT);
         // send commands to the joints
         sendJointCommands();
       }
@@ -1545,6 +1611,7 @@ return_type KortexMultiInterfaceHardware::write(
       }
       else
       {
+        setWriteBranch(WriteBranch::LOW_LEVEL_IDLE);
         // Keep alive mode - no controller active
         requestCyclicFeedback();
         // RCLCPP_DEBUG(get_logger(), "No controller active in LOW_LEVEL_SERVOING mode !");
@@ -1552,6 +1619,7 @@ return_type KortexMultiInterfaceHardware::write(
     }
     else
     {
+      setWriteBranch(WriteBranch::UNSUPPORTED_STATE);
       // Keep alive mode - no controller active
       requestCyclicFeedback();
       RCLCPP_DEBUG(
@@ -1564,9 +1632,11 @@ return_type KortexMultiInterfaceHardware::write(
   {
     // this is needed when the robot was faulted
     // so we can internally conclude it is not faulted anymore
+    setWriteBranch(WriteBranch::IN_FAULT);
     requestCyclicFeedback();
   }
 
+  checkTestReaction();
   return return_type::OK;
 }
 
@@ -1610,12 +1680,16 @@ void KortexMultiInterfaceHardware::sendHoldCommand()
 
 void KortexMultiInterfaceHardware::sendCyclicCommand()
 {
+  // Count the frame also when the call fails: a frame without a reply ages the feedback
+  const std::uint64_t seq = ++sent_seq_;
   try
   {
-    kortex_->base_cyclic.Refresh_callback(base_command_, replyCallback(++sent_seq_));
+    injectUdpFault();
+    kortex_->base_cyclic.Refresh_callback(base_command_, replyCallback(seq));
   }
   catch (const std::exception & ex)
   {
+    ++caught_exceptions_;
     RCLCPP_ERROR_THROTTLE(
       get_logger(), *get_clock(), 1000, "Could not send the command: %s", ex.what());
   }
@@ -1623,12 +1697,15 @@ void KortexMultiInterfaceHardware::sendCyclicCommand()
 
 void KortexMultiInterfaceHardware::requestCyclicFeedback()
 {
+  const std::uint64_t seq = ++sent_seq_;
   try
   {
-    kortex_->base_cyclic.RefreshFeedback_callback(replyCallback(++sent_seq_));
+    injectUdpFault();
+    kortex_->base_cyclic.RefreshFeedback_callback(replyCallback(seq));
   }
   catch (const std::exception & ex)
   {
+    ++caught_exceptions_;
     RCLCPP_ERROR_THROTTLE(
       get_logger(), *get_clock(), 1000, "Could not request the feedback: %s", ex.what());
   }
@@ -1691,7 +1768,127 @@ void KortexMultiInterfaceHardware::sendTwistCommand()
   k_api_twist_->set_angular_x(static_cast<float>(twist_commands_[3]));
   k_api_twist_->set_angular_y(static_cast<float>(twist_commands_[4]));
   k_api_twist_->set_angular_z(static_cast<float>(twist_commands_[5]));
+  injectTcpFault();
   kortex_->base.SendTwistCommand(k_api_twist_command_);
+}
+
+void KortexMultiInterfaceHardware::applyTestInjection()
+{
+  if (!use_test_interfaces_)
+  {
+    return;
+  }
+
+  // A changed test command marks the injection cycle and arms its exception counter
+  bool changed = false;
+  for (std::size_t i = 0; i < TEST_COMMAND_COUNT; ++i)
+  {
+    if (isSameValue(test_commands_[i], test_commands_last_[i]))
+    {
+      continue;
+    }
+    test_commands_last_[i] = test_commands_[i];
+    changed = true;
+    const int count = std::isnan(test_commands_[i]) ? 0 : static_cast<int>(test_commands_[i]);
+    if (i == INJECT_UDP_EXCEPTION)
+    {
+      remaining_udp_exceptions_ = count;
+    }
+    else if (i == INJECT_TCP_EXCEPTION)
+    {
+      remaining_tcp_exceptions_ = count;
+    }
+  }
+  if (changed)
+  {
+    test_states_[INJECT_CYCLE] = test_states_[CYCLE_COUNT];
+    test_states_[REACT_CYCLE] = std::numeric_limits<double>::quiet_NaN();
+    branch_at_injection_ = static_cast<WriteBranch>(test_states_[WRITE_BRANCH]);
+    caught_exceptions_at_injection_ = static_cast<double>(caught_exceptions_.load());
+  }
+
+  // Override the feedback before read() evaluates it
+  const double arm_state = test_commands_[INJECT_ARM_STATE];
+  if (!std::isnan(arm_state) && k_api::Common::ArmState_IsValid(static_cast<int>(arm_state)))
+  {
+    feedback_.mutable_base()->set_active_state(
+      static_cast<k_api::Common::ArmState>(static_cast<int>(arm_state)));
+  }
+  const double actuator_fault = test_commands_[INJECT_ACTUATOR_FAULT];
+  if (!std::isnan(actuator_fault) && feedback_.actuators_size() > 0)
+  {
+    feedback_.mutable_actuators(0)->set_fault_bank_a(static_cast<std::uint32_t>(actuator_fault));
+  }
+  const double base_fault = test_commands_[INJECT_BASE_FAULT];
+  if (!std::isnan(base_fault))
+  {
+    feedback_.mutable_base()->set_fault_bank_a(static_cast<std::uint32_t>(base_fault));
+  }
+}
+
+void KortexMultiInterfaceHardware::injectUdpFault()
+{
+  if (!use_test_interfaces_)
+  {
+    return;
+  }
+
+  const double delay_us = test_commands_[INJECT_UDP_DELAY_US];
+  if (!std::isnan(delay_us) && delay_us > 0.0)
+  {
+    // Busy wait: a late frame keeps the real-time thread busy
+    const auto end =
+      std::chrono::steady_clock::now() + std::chrono::microseconds(static_cast<int64_t>(delay_us));
+    while (std::chrono::steady_clock::now() < end)
+    {
+    }
+  }
+  if (remaining_udp_exceptions_ > 0)
+  {
+    --remaining_udp_exceptions_;
+    throw k_api::KDetailedException(
+      k_api::KError(k_api::ERROR_PROTOCOL_CLIENT, k_api::METHOD_TIMEOUT, "Injected UDP fault"));
+  }
+}
+
+void KortexMultiInterfaceHardware::injectTcpFault()
+{
+  if (!use_test_interfaces_)
+  {
+    return;
+  }
+  // The real-time loop arms the counter, the worker and the transitions use it
+  int remaining = remaining_tcp_exceptions_.load();
+  while (remaining > 0 &&
+         !remaining_tcp_exceptions_.compare_exchange_weak(remaining, remaining - 1))
+  {
+  }
+  if (remaining > 0)
+  {
+    throw k_api::KDetailedException(
+      k_api::KError(k_api::ERROR_PROTOCOL_CLIENT, k_api::METHOD_TIMEOUT, "Injected TCP fault"));
+  }
+}
+
+void KortexMultiInterfaceHardware::setWriteBranch(WriteBranch branch)
+{
+  test_states_[WRITE_BRANCH] = static_cast<double>(branch);
+}
+
+void KortexMultiInterfaceHardware::checkTestReaction()
+{
+  if (
+    !use_test_interfaces_ || std::isnan(test_states_[INJECT_CYCLE]) ||
+    !std::isnan(test_states_[REACT_CYCLE]))
+  {
+    return;
+  }
+  if (
+    test_states_[WRITE_BRANCH] != static_cast<double>(branch_at_injection_) ||
+    static_cast<double>(caught_exceptions_.load()) != caught_exceptions_at_injection_)
+  {
+    test_states_[REACT_CYCLE] = test_states_[CYCLE_COUNT];
+  }
 }
 
 }  // namespace kortex_driver
