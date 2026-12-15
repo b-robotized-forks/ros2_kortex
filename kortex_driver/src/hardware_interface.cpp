@@ -523,6 +523,7 @@ CallbackReturn KortexMultiInterfaceHardware::on_error(
   stop_modes_.clear();
   block_write = false;
   active_ = false;
+  fault_reset_running_ = false;
 
   // The hardware goes to unconfigured. on_configure waits for the worker and connects again.
   return CallbackReturn::SUCCESS;
@@ -618,6 +619,14 @@ void KortexMultiInterfaceHardware::runWorker()
       continue;
     }
 
+    if (requests & FAULT_RESET)
+    {
+      resetFault(fault_reset_mode_);
+    }
+    if (requests & SEND_GRIPPER)
+    {
+      sendGripperTarget();
+    }
     if (requests & LEAVE_LOW_LEVEL)
     {
       try
@@ -632,6 +641,7 @@ void KortexMultiInterfaceHardware::runWorker()
     if (requests & DISCONNECT)
     {
       disconnect();
+      gripper_target_sent_ = NO_CMD;
     }
 
     {
@@ -639,6 +649,72 @@ void KortexMultiInterfaceHardware::runWorker()
       worker_busy_ = false;
     }
     worker_cv_.notify_all();
+  }
+}
+
+void KortexMultiInterfaceHardware::resetFault(k_api::Base::ServoingMode servoing_mode)
+{
+  // The fault controller waits for a result, so always store one
+  double result = 0.0;
+  try
+  {
+    auto mode = k_api::Base::ServoingModeInformation();
+    mode.set_servoing_mode(k_api::Base::ServoingMode::SINGLE_LEVEL_SERVOING);
+    base_.SetServoingMode(mode);
+    // apply emergency stop - twice to make it sure as calling it once appeared to be unreliable
+    // (detected by testing)
+    base_.ApplyEmergencyStop(0, {false, 0, 100});
+    base_.ApplyEmergencyStop(0, {false, 0, 100});
+    base_.ClearFaults();
+    // back to original servoing mode
+    if (
+      servoing_mode == k_api::Base::ServoingMode::SINGLE_LEVEL_SERVOING ||
+      servoing_mode == k_api::Base::ServoingMode::LOW_LEVEL_SERVOING)
+    {
+      mode.set_servoing_mode(servoing_mode);
+      base_.SetServoingMode(mode);
+    }
+    result = 1.0;
+  }
+  catch (k_api::KDetailedException & ex)
+  {
+    RCLCPP_ERROR(
+      get_logger(), "Fault reset failed: %s, sub-code %s", ex.what(),
+      k_api::SubErrorCodes_Name(k_api::SubErrorCodes(ex.getErrorInfo().getError().error_sub_code()))
+        .c_str());
+  }
+  catch (const std::exception & ex)
+  {
+    RCLCPP_ERROR(get_logger(), "Fault reset failed: %s", ex.what());
+  }
+  catch (...)
+  {
+    RCLCPP_ERROR(get_logger(), "Fault reset failed.");
+  }
+  fault_reset_result_ = result;
+}
+
+void KortexMultiInterfaceHardware::sendGripperTarget()
+{
+  // A position command is an absolute target: send each new target once
+  const double target = gripper_target_;
+  if (std::isnan(target) || target == gripper_target_sent_)
+  {
+    return;
+  }
+  k_api::Base::GripperCommand gripper_command;
+  gripper_command.set_mode(k_api::Base::GRIPPER_POSITION);
+  auto finger = gripper_command.mutable_gripper()->add_finger();
+  finger->set_finger_identifier(1);
+  finger->set_value(static_cast<float>(target));
+  try
+  {
+    base_.SendGripperCommand(gripper_command);
+    gripper_target_sent_ = target;
+  }
+  catch (const std::exception & ex)
+  {
+    RCLCPP_ERROR(get_logger(), "Could not send the gripper command: %s", ex.what());
   }
 }
 
@@ -986,6 +1062,10 @@ CallbackReturn KortexMultiInterfaceHardware::on_activate(
   {
     return CallbackReturn::ERROR;
   }
+  // The worker is idle: start without an open fault reset or gripper target
+  fault_reset_running_ = false;
+  gripper_target_ = NO_CMD;
+  gripper_target_sent_ = NO_CMD;
 
   // low level servoing on activation
   servoing_mode_hw_.set_servoing_mode(Kinova::Api::Base::LOW_LEVEL_SERVOING);
@@ -1200,45 +1280,28 @@ return_type KortexMultiInterfaceHardware::write(
     return return_type::OK;
   }
 
-  if (!std::isnan(reset_fault_cmd_) && fault_controller_running_)
+  // Fault reset: the worker makes the TCP calls, the result goes to the controller when ready
+  if (!std::isnan(reset_fault_cmd_) && fault_controller_running_ && !fault_reset_running_)
   {
-    try
-    {
-      // change servoing mode first
-      servoing_mode_hw_.set_servoing_mode(k_api::Base::ServoingMode::SINGLE_LEVEL_SERVOING);
-      base_.SetServoingMode(servoing_mode_hw_);
-      // apply emergency stop - twice to make it sure as calling it once appeared to be unreliable
-      // (detected by testing)
-      base_.ApplyEmergencyStop(0, {false, 0, 100});
-      base_.ApplyEmergencyStop(0, {false, 0, 100});
-      // clear faults
-      base_.ClearFaults();
-      // back to original servoing mode
-      if (
-        arm_mode_ == k_api::Base::ServoingMode::SINGLE_LEVEL_SERVOING ||
-        arm_mode_ == k_api::Base::ServoingMode::LOW_LEVEL_SERVOING)
-      {
-        servoing_mode_hw_.set_servoing_mode(arm_mode_);
-        base_.SetServoingMode(servoing_mode_hw_);
-      }
-      reset_fault_async_success_ = 1.0;
-    }
-    catch (k_api::KDetailedException & ex)
-    {
-      RCLCPP_ERROR_STREAM(get_logger(), "Kortex exception: " << ex.what());
-
-      RCLCPP_ERROR_STREAM(
-        get_logger(), "Error sub-code: " << k_api::SubErrorCodes_Name(
-                        k_api::SubErrorCodes((ex.getErrorInfo().getError().error_sub_code()))));
-      reset_fault_async_success_ = 0.0;
-    }
-    catch (...)
-    {
-      reset_fault_async_success_ = 0.0;
-    }
     reset_fault_cmd_ = NO_CMD;
     set_command(reset_fault_cmd_handle_, reset_fault_cmd_, false);
+    fault_reset_mode_ = arm_mode_;
+    fault_reset_result_ = NO_CMD;
+    fault_reset_running_ = true;
+    requestWorker(FAULT_RESET);
+  }
+  if (fault_reset_running_)
+  {
+    const double result = fault_reset_result_;
+    if (std::isnan(result))
+    {
+      // The base is in single level during the reset: send no commands
+      requestCyclicFeedback();
+      return return_type::OK;
+    }
+    reset_fault_async_success_ = result;
     set_command(reset_fault_async_success_handle_, reset_fault_async_success_, false);
+    fault_reset_running_ = false;
   }
 
   if (in_fault_ == 0.0)
@@ -1248,7 +1311,7 @@ return_type KortexMultiInterfaceHardware::write(
       // Twist controller active
       if (twist_controller_running_)
       {
-        // twist control
+        // Twist mode is not real-time compatible for now: SendTwistCommand is a blocking TCP call.
         sendTwistCommand();
       }
       else
@@ -1384,36 +1447,24 @@ void KortexMultiInterfaceHardware::sendGripperCommand(
 {
   if (gripper_controller_running_ && !std::isnan(position) && use_internal_bus_gripper_comm_)
   {
-    try
+    if (arm_mode == k_api::Base::ServoingMode::SINGLE_LEVEL_SERVOING)
     {
-      if (arm_mode == k_api::Base::ServoingMode::SINGLE_LEVEL_SERVOING)
+      // TCP call: the worker sends it. This values needs to be between 0 and 1.
+      const double target = position / 0.81;
+      if (target != gripper_target_)
       {
-        k_api::Base::GripperCommand gripper_command;
-        gripper_command.set_mode(k_api::Base::GRIPPER_POSITION);
-        auto finger = gripper_command.mutable_gripper()->add_finger();
-        finger->set_finger_identifier(1);
-        finger->set_value(
-          static_cast<float>(position / 0.81));  // This values needs to be between 0 and 1
-        base_.SendGripperCommand(gripper_command);
-      }
-      else if (arm_mode == k_api::Base::ServoingMode::LOW_LEVEL_SERVOING)
-      {
-        // % open/closed, this values needs to be between 0 and 100
-        gripper_motor_command_->set_position(static_cast<float>(position / 0.81 * 100.0));
-        // % gripper speed between 0 and 100 percent
-        gripper_motor_command_->set_velocity(static_cast<float>(velocity));
-        // % max force threshold, between 0 and 100
-        gripper_motor_command_->set_force(static_cast<float>(force));
+        gripper_target_ = target;
+        requestWorker(SEND_GRIPPER);
       }
     }
-    catch (k_api::KDetailedException & ex)
+    else if (arm_mode == k_api::Base::ServoingMode::LOW_LEVEL_SERVOING)
     {
-      RCLCPP_ERROR(get_logger(), "Exception caught while sending internal gripper command!");
-      RCLCPP_ERROR_STREAM(get_logger(), "Kortex exception: " << ex.what());
-
-      RCLCPP_ERROR_STREAM(
-        get_logger(), "Error sub-code: " << k_api::SubErrorCodes_Name(
-                        k_api::SubErrorCodes((ex.getErrorInfo().getError().error_sub_code()))));
+      // % open/closed, this values needs to be between 0 and 100
+      gripper_motor_command_->set_position(static_cast<float>(position / 0.81 * 100.0));
+      // % gripper speed between 0 and 100 percent
+      gripper_motor_command_->set_velocity(static_cast<float>(velocity));
+      // % max force threshold, between 0 and 100
+      gripper_motor_command_->set_force(static_cast<float>(force));
     }
   }
 }

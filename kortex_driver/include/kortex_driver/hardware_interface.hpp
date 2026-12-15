@@ -172,12 +172,14 @@ private:
   // True when active: write() sends the frames. When inactive, read() requests the feedback.
   std::atomic<bool> active_ = false;
 
-  // Worker thread for the TCP calls of on_deactivate() and on_error(), which can run in the
-  // real-time loop. They set request bits; the worker makes the calls.
+  // Worker thread for the TCP calls that must not run in the real-time loop. The callers set
+  // request bits; the worker makes the calls.
   enum WorkerRequest : std::uint32_t
   {
     LEAVE_LOW_LEVEL = 1u << 0,
     DISCONNECT = 1u << 1,
+    FAULT_RESET = 1u << 2,
+    SEND_GRIPPER = 1u << 3,
   };
   static constexpr std::chrono::milliseconds WORKER_POLL_PERIOD{10};
   static constexpr std::chrono::seconds WORKER_WAIT_TIMEOUT{10};
@@ -187,6 +189,14 @@ private:
   std::atomic<std::uint32_t> worker_requests_ = 0;
   bool worker_busy_ = false;  // Guarded by worker_mutex_
   bool worker_stop_ = false;  // Guarded by worker_mutex_
+  // Fault reset in the worker: servoing mode to restore, and the result (NaN while it runs)
+  std::atomic<k_api::Base::ServoingMode> fault_reset_mode_ =
+    k_api::Base::ServoingMode::SINGLE_LEVEL_SERVOING;
+  std::atomic<double> fault_reset_result_ = NO_CMD;
+  bool fault_reset_running_ = false;  // Real-time loop only
+  // Single-level gripper target for the worker, finger value from 0 to 1
+  std::atomic<double> gripper_target_ = NO_CMD;
+  double gripper_target_sent_ = NO_CMD;  // Worker only
   std::vector<double> arm_commands_positions_;
   std::vector<double> arm_commands_velocities_;
   std::vector<double> arm_commands_efforts_;
@@ -299,6 +309,9 @@ private:
   // Wait until the worker has done all requests. Not for the real-time loop.
   bool waitForWorker();
   void runWorker();
+  // Worker jobs
+  void resetFault(k_api::Base::ServoingMode servoing_mode);
+  void sendGripperTarget();
 };
 
 }  // namespace kortex_driver
