@@ -26,6 +26,7 @@ find_package(hardware_interface REQUIRED)
 find_package(pluginlib REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(kortex_api REQUIRED)
+find_package(realtime_tools REQUIRED)
 
 #Current: only support Linux x86_64 and aarch64
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64")
@@ -66,7 +67,7 @@ add_library(
   src/hardware_interface.cpp
   src/kortex_math_util.cpp
 )
-target_link_libraries(${PROJECT_NAME} KortexApiCpp)
+target_link_libraries(${PROJECT_NAME} KortexApiCpp realtime_tools::thread_priority)
 target_include_directories(
   ${PROJECT_NAME}
   PRIVATE

@@ -22,6 +22,9 @@
  */
 //----------------------------------------------------------------------
 
+#include <pthread.h>
+#include <sched.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -40,11 +43,83 @@
 
 #include "hardware_interface/types/hardware_interface_type_values.hpp"
 #include "rclcpp/rclcpp.hpp"
+#include "realtime_tools/realtime_helpers.hpp"
 
 #include "version.h"  // NOLINT(build/include_subdir): Kortex API header
 
 namespace
 {
+// Sets the SCHED_FIFO priority, the CPU cores and the name of the current thread, and restores the
+// old values on destruction. A new thread copies these settings from the thread that creates it.
+class ScopedThreadSettings
+{
+public:
+  ScopedThreadSettings(
+    const rclcpp::Logger & logger, int priority, const std::vector<int> & cpus,
+    const std::string & name)
+  : thread_(pthread_self())
+  {
+    pthread_getschedparam(thread_, &policy_, &param_);
+    cpu_set_t cpu_set;
+    CPU_ZERO(&cpu_set);
+    if (pthread_getaffinity_np(thread_, sizeof(cpu_set), &cpu_set) == 0)
+    {
+      for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
+      {
+        if (CPU_ISSET(cpu, &cpu_set))
+        {
+          cpus_.push_back(cpu);
+        }
+      }
+    }
+    char old_name[16] = {};
+    if (pthread_getname_np(thread_, old_name, sizeof(old_name)) == 0)
+    {
+      name_ = old_name;
+    }
+
+    if (priority > 0 && !realtime_tools::configure_sched_fifo(priority))
+    {
+      RCLCPP_WARN(
+        logger, "Could not set the SCHED_FIFO priority %d: the Kortex threads run without it.",
+        priority);
+    }
+    if (!cpus.empty())
+    {
+      const auto [ok, message] = realtime_tools::set_current_thread_affinity(cpus);
+      if (!ok)
+      {
+        RCLCPP_WARN(
+          logger, "Could not set the CPU cores of the Kortex threads: %s", message.c_str());
+      }
+    }
+    realtime_tools::set_current_thread_name(name);
+  }
+
+  ~ScopedThreadSettings()
+  {
+    pthread_setschedparam(thread_, policy_, &param_);
+    if (!cpus_.empty())
+    {
+      realtime_tools::set_current_thread_affinity(cpus_);
+    }
+    if (!name_.empty())
+    {
+      realtime_tools::set_current_thread_name(name_);
+    }
+  }
+
+  ScopedThreadSettings(const ScopedThreadSettings &) = delete;
+  ScopedThreadSettings & operator=(const ScopedThreadSettings &) = delete;
+
+private:
+  pthread_t thread_;
+  int policy_ = SCHED_OTHER;
+  sched_param param_{};
+  std::vector<int> cpus_;
+  std::string name_;
+};
+
 // Descriptions of the interfaces that the URDF does not list
 std::vector<hardware_interface::InterfaceDescription> unlisted_descriptions(
   const std::vector<std::pair<std::string, double *>> & values,
@@ -245,6 +320,34 @@ CallbackReturn KortexMultiInterfaceHardware::on_init(
   }
   RCLCPP_INFO(get_logger(), "Max feedback age is '%lu' cycles", max_feedback_age_cycles_);
 
+  // Optional SCHED_FIFO priority and CPU cores of the threads that the Kortex API starts
+  const std::string kortex_threads_priority = get_parameter("kortex_threads_priority");
+  if (!kortex_threads_priority.empty())
+  {
+    kortex_threads_priority_ = std::stoi(kortex_threads_priority);
+    if (kortex_threads_priority_ < 0 || kortex_threads_priority_ > 99)
+    {
+      RCLCPP_ERROR(
+        get_logger(), "Incorrect kortex_threads_priority '%d'! Use 0 to 99.",
+        kortex_threads_priority_);
+      return CallbackReturn::ERROR;
+    }
+  }
+  const std::string kortex_threads_cpus = get_parameter("kortex_threads_cpus");
+  if (!kortex_threads_cpus.empty())
+  {
+    kortex_threads_cpus_ = realtime_tools::parse_cpu_list(kortex_threads_cpus);
+    if (kortex_threads_cpus_.empty())
+    {
+      RCLCPP_ERROR(
+        get_logger(), "Incorrect kortex_threads_cpus '%s'!", kortex_threads_cpus.c_str());
+      return CallbackReturn::ERROR;
+    }
+  }
+  RCLCPP_INFO(
+    get_logger(), "Kortex threads: priority '%d', CPU cores '%s'", kortex_threads_priority_,
+    kortex_threads_cpus.empty() ? "no change" : kortex_threads_cpus.c_str());
+
   // Connection data, used in on_configure
   robot_ip_ = robot_ip;
   port_ = port;
@@ -413,16 +516,24 @@ CallbackReturn KortexMultiInterfaceHardware::on_configure(
 
   RCLCPP_INFO_STREAM(get_logger(), "Connecting to robot at " << robot_ip_);
 
-  // connections
-  router_tcp_.SetActivationStatus(true);
-  router_udp_realtime_.SetActivationStatus(true);
-  transport_tcp_.connect(robot_ip_, port_);
-  transport_udp_realtime_.connect(robot_ip_, port_realtime_);
+  {
+    // connect() and CreateSession() start the Kortex threads, which copy these settings. The guard
+    // restores this thread, which belongs to the controller manager, at the end of the block.
+    const ScopedThreadSettings kortex_thread_settings(
+      get_logger(), kortex_threads_priority_, kortex_threads_cpus_, "kortex_io");
 
-  // Session manager service wrapper
-  RCLCPP_INFO(get_logger(), "Creating session for communication");
-  session_manager_.CreateSession(create_session_info_);
-  callWithUdpReceive([this]() { session_manager_real_time_.CreateSession(create_session_info_); });
+    // connections
+    router_tcp_.SetActivationStatus(true);
+    router_udp_realtime_.SetActivationStatus(true);
+    transport_tcp_.connect(robot_ip_, port_);
+    transport_udp_realtime_.connect(robot_ip_, port_realtime_);
+
+    // Session manager service wrapper
+    RCLCPP_INFO(get_logger(), "Creating session for communication");
+    session_manager_.CreateSession(create_session_info_);
+    callWithUdpReceive([this]()
+                       { session_manager_real_time_.CreateSession(create_session_info_); });
+  }
   connected_ = true;
   RCLCPP_INFO(get_logger(), "Session created");
 

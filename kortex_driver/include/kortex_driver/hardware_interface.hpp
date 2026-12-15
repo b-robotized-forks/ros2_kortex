@@ -167,6 +167,9 @@ private:
   std::uint64_t replies_ = 0;
   // read() returns ERROR when more frames than this are sent without a reply
   std::uint64_t max_feedback_age_cycles_ = 10;
+  // SCHED_FIFO priority (0: no change) and CPU cores (empty: no change) of the Kortex threads
+  int kortex_threads_priority_ = 0;
+  std::vector<int> kortex_threads_cpus_;
   // Maximum calls of processReceive() in one read()
   static constexpr int MAX_REPLIES_PER_READ = 8;
   // True when active: write() sends the frames. When inactive, read() requests the feedback.
