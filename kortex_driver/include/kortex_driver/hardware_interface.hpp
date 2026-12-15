@@ -94,6 +94,7 @@ enum TestCommand : std::size_t
   INJECT_UDP_DELAY_US,    // busy wait before each cyclic (UDP) frame
   INJECT_TCP_EXCEPTION,   // next N TCP calls throw; armed when the value changes
   INJECT_PREPARE_ERROR,   // prepare_command_mode_switch returns ERROR when > 0
+  RESET_STATS,            // a change of the value sets the statistics states to 0
   TEST_COMMAND_COUNT
 };
 
@@ -108,6 +109,17 @@ enum TestState : std::size_t
   CAUGHT_EXCEPTIONS,  // exceptions caught and not reported to the controller manager
   INJECT_CYCLE,       // cycle in which the last change of a test command was seen
   REACT_CYCLE,        // first cycle after INJECT_CYCLE with a new write branch or caught exception
+  // Statistics since the last RESET_STATS, for long runs
+  MAX_FEEDBACK_AGE,        // largest FEEDBACK_AGE
+  LATE_REPLY_CYCLES,       // cycles with FEEDBACK_AGE > 0
+  LATE_REPLIES,            // replies that came one or more cycles late
+  MAX_REPLY_DELAY_CYCLES,  // largest delay of a late reply, in cycles
+  LOST_REPLIES,            // frames without a reply (one too high while a frame is on its way)
+  MAX_READ_US,             // longest read()
+  MAX_WRITE_US,            // longest write()
+  MAX_PERIOD_US,           // longest time between the starts of two read() calls
+  OVERRUN_CYCLES,          // periods longer than 1.5 hardware periods
+  FAULT_CYCLES,            // write() calls in the IN_FAULT or UNSUPPORTED_STATE branch
   TEST_STATE_COUNT
 };
 
@@ -408,6 +420,19 @@ private:
   std::atomic<std::uint64_t> caught_exceptions_ = 0;  // Counted in the RT loop and the worker
   WriteBranch branch_at_injection_ = WriteBranch::NONE;
   double caught_exceptions_at_injection_ = 0.0;
+  // Statistics: counter values at the last reset, start of the last read(), overrun limit
+  std::uint64_t stats_sent_seq_ = 0;
+  std::uint64_t stats_replies_ = 0;
+  std::chrono::steady_clock::time_point last_read_start_{};
+  double overrun_period_us_ = 1500.0;
+
+  /// read() and write() without the statistics
+  return_type readFromRobot();
+  return_type writeToRobot();
+  /// Set the statistics states to 0.
+  void resetStats();
+  /// Update the duration and period statistics at the start and the end of read().
+  void updateReadStats(std::chrono::steady_clock::time_point start);
 
   /// Detect changed test commands and override the feedback with the injected values.
   void applyTestInjection();

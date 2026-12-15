@@ -141,11 +141,20 @@ std::vector<hardware_interface::InterfaceDescription> unlisted_descriptions(
 
 constexpr char TEST_PREFIX[] = "kortex_test";
 constexpr std::array<const char *, kortex_driver::TEST_COMMAND_COUNT> TEST_COMMAND_NAMES = {
-  "inject_arm_state",    "inject_actuator_fault", "inject_base_fault",   "inject_udp_exception",
-  "inject_udp_delay_us", "inject_tcp_exception",  "inject_prepare_error"};
+  "inject_arm_state",    "inject_actuator_fault", "inject_base_fault",    "inject_udp_exception",
+  "inject_udp_delay_us", "inject_tcp_exception",  "inject_prepare_error", "reset_stats"};
 constexpr std::array<const char *, kortex_driver::TEST_STATE_COUNT> TEST_STATE_NAMES = {
-  "cycle_count",  "write_branch",      "arm_state",    "servoing_mode",
-  "feedback_age", "caught_exceptions", "inject_cycle", "react_cycle"};
+  "cycle_count",      "write_branch",      "arm_state",    "servoing_mode",
+  "feedback_age",     "caught_exceptions", "inject_cycle", "react_cycle",
+  "max_feedback_age", "late_reply_cycles", "late_replies", "max_reply_delay_cycles",
+  "lost_replies",     "max_read_us",       "max_write_us", "max_period_us",
+  "overrun_cycles",   "fault_cycles"};
+
+double elapsedUs(
+  std::chrono::steady_clock::time_point start, std::chrono::steady_clock::time_point end)
+{
+  return std::chrono::duration<double, std::micro>(end - start).count();
+}
 
 bool isSameValue(double a, double b) { return (std::isnan(a) && std::isnan(b)) || a == b; }
 
@@ -490,6 +499,10 @@ CallbackReturn KortexMultiInterfaceHardware::on_init(
   test_states_.fill(0.0);
   test_states_[INJECT_CYCLE] = std::numeric_limits<double>::quiet_NaN();
   test_states_[REACT_CYCLE] = std::numeric_limits<double>::quiet_NaN();
+  if (get_hardware_info().rw_rate > 0)
+  {
+    overrun_period_us_ = 1.5e6 / get_hardware_info().rw_rate;
+  }
   if (use_test_interfaces_)
   {
     RCLCPP_WARN(
@@ -643,6 +656,8 @@ CallbackReturn KortexMultiInterfaceHardware::connect()
     return CallbackReturn::ERROR;
   }
 
+  // read() was not called while unconfigured: do not count that time as a period
+  last_read_start_ = {};
   // First feedback, read() also uses it in the inactive state
   callWithUdpReceive([this]() { feedback_ = kortex_->base_cyclic.RefreshFeedback(); });
   // No gripper velocity from a position of an earlier connection
@@ -1452,6 +1467,18 @@ CallbackReturn KortexMultiInterfaceHardware::on_deactivate(
 return_type KortexMultiInterfaceHardware::read(
   const rclcpp::Time & /*time*/, const rclcpp::Duration & period)
 {
+  if (!use_test_interfaces_)
+  {
+    return readFromRobot();
+  }
+  const auto start = std::chrono::steady_clock::now();
+  const return_type result = readFromRobot();
+  updateReadStats(start);
+  return result;
+}
+
+return_type KortexMultiInterfaceHardware::readFromRobot()
+{
   // Take the replies in the socket. processReceive(0) does not wait. The reply callback
   // counts each reply, so stop when a call brings no new reply.
   for (int i = 0; i < MAX_REPLIES_PER_READ; ++i)
@@ -1469,6 +1496,15 @@ return_type KortexMultiInterfaceHardware::read(
   // One frame goes out in each cycle, so the frames without a reply are the age in cycles
   const std::uint64_t feedback_age = sent_seq_ - newest_seq_;
   test_states_[FEEDBACK_AGE] = static_cast<double>(feedback_age);
+  test_states_[MAX_FEEDBACK_AGE] =
+    std::max(test_states_[MAX_FEEDBACK_AGE], static_cast<double>(feedback_age));
+  if (feedback_age > 0)
+  {
+    test_states_[LATE_REPLY_CYCLES] += 1.0;
+  }
+  test_states_[LOST_REPLIES] = std::max(
+    0.0, static_cast<double>(sent_seq_ - stats_sent_seq_) -
+           static_cast<double>(replies_ - stats_replies_));
   if (feedback_age > max_feedback_age_cycles_)
   {
     RCLCPP_ERROR(get_logger(), "No reply from the robot for %lu cycles.", feedback_age);
@@ -1592,6 +1628,19 @@ void KortexMultiInterfaceHardware::writeCommandInterfaces()
 
 return_type KortexMultiInterfaceHardware::write(
   const rclcpp::Time & /*time*/, const rclcpp::Duration & /*period*/)
+{
+  if (!use_test_interfaces_)
+  {
+    return writeToRobot();
+  }
+  const auto start = std::chrono::steady_clock::now();
+  const return_type result = writeToRobot();
+  test_states_[MAX_WRITE_US] =
+    std::max(test_states_[MAX_WRITE_US], elapsedUs(start, std::chrono::steady_clock::now()));
+  return result;
+}
+
+return_type KortexMultiInterfaceHardware::writeToRobot()
 {
   readCommandInterfaces();
 
@@ -1783,6 +1832,13 @@ KortexMultiInterfaceHardware::replyCallback(std::uint64_t seq)
   return [this, seq](const k_api::Error & error, const k_api::BaseCyclic::Feedback & feedback)
   {
     ++replies_;
+    // On time, the reply to the frame of the last write() comes in the next read()
+    if (seq < sent_seq_)
+    {
+      test_states_[LATE_REPLIES] += 1.0;
+      test_states_[MAX_REPLY_DELAY_CYCLES] =
+        std::max(test_states_[MAX_REPLY_DELAY_CYCLES], static_cast<double>(sent_seq_ - seq));
+    }
     if (error.error_code() == k_api::ERROR_NONE && seq > newest_seq_)
     {
       feedback_ = feedback;
@@ -1853,6 +1909,11 @@ void KortexMultiInterfaceHardware::applyTestInjection()
       continue;
     }
     test_commands_last_[i] = test_commands_[i];
+    if (i == RESET_STATS)
+    {
+      resetStats();
+      continue;
+    }
     changed = true;
     const int count = std::isnan(test_commands_[i]) ? 0 : static_cast<int>(test_commands_[i]);
     if (i == INJECT_UDP_EXCEPTION)
@@ -1938,6 +1999,37 @@ void KortexMultiInterfaceHardware::injectTcpFault()
 void KortexMultiInterfaceHardware::setWriteBranch(WriteBranch branch)
 {
   test_states_[WRITE_BRANCH] = static_cast<double>(branch);
+  if (branch == WriteBranch::IN_FAULT || branch == WriteBranch::UNSUPPORTED_STATE)
+  {
+    test_states_[FAULT_CYCLES] += 1.0;
+  }
+}
+
+void KortexMultiInterfaceHardware::resetStats()
+{
+  for (std::size_t i = MAX_FEEDBACK_AGE; i < TEST_STATE_COUNT; ++i)
+  {
+    test_states_[i] = 0.0;
+  }
+  stats_sent_seq_ = sent_seq_;
+  stats_replies_ = replies_;
+  last_read_start_ = {};
+}
+
+void KortexMultiInterfaceHardware::updateReadStats(std::chrono::steady_clock::time_point start)
+{
+  test_states_[MAX_READ_US] =
+    std::max(test_states_[MAX_READ_US], elapsedUs(start, std::chrono::steady_clock::now()));
+  if (last_read_start_ != std::chrono::steady_clock::time_point{})
+  {
+    const double period_us = elapsedUs(last_read_start_, start);
+    test_states_[MAX_PERIOD_US] = std::max(test_states_[MAX_PERIOD_US], period_us);
+    if (period_us > overrun_period_us_)
+    {
+      test_states_[OVERRUN_CYCLES] += 1.0;
+    }
+  }
+  last_read_start_ = start;
 }
 
 void KortexMultiInterfaceHardware::checkTestReaction()
