@@ -108,6 +108,20 @@ KortexMultiInterfaceHardware::KortexMultiInterfaceHardware()
 {
 }
 
+KortexMultiInterfaceHardware::~KortexMultiInterfaceHardware()
+{
+  // The worker finishes its open requests, then stops
+  {
+    std::lock_guard<std::mutex> lock(worker_mutex_);
+    worker_stop_ = true;
+  }
+  worker_cv_.notify_all();
+  if (worker_.joinable())
+  {
+    worker_.join();
+  }
+}
+
 CallbackReturn KortexMultiInterfaceHardware::on_init(
   const hardware_interface::HardwareComponentInterfaceParams & params)
 {
@@ -367,6 +381,9 @@ CallbackReturn KortexMultiInterfaceHardware::on_init(
     RCLCPP_INFO(get_logger(), "Using internal bus communication for gripper!");
   }
 
+  // Worker for the TCP calls of the transitions that can run in the real-time loop
+  worker_ = std::thread(&KortexMultiInterfaceHardware::runWorker, this);
+
   RCLCPP_INFO(get_logger(), "Hardware Interface successfully configured");
   return CallbackReturn::SUCCESS;
 }
@@ -374,6 +391,12 @@ CallbackReturn KortexMultiInterfaceHardware::on_init(
 CallbackReturn KortexMultiInterfaceHardware::on_configure(
   const rclcpp_lifecycle::State & /* previous_state */)
 {
+  // An on_error() before can still close the old connection in the worker
+  if (!waitForWorker())
+  {
+    return CallbackReturn::ERROR;
+  }
+
   state_handles_.clear();
   for (const auto & [name, value] : state_values_)
   {
@@ -449,6 +472,10 @@ CallbackReturn KortexMultiInterfaceHardware::on_configure(
 CallbackReturn KortexMultiInterfaceHardware::on_cleanup(
   const rclcpp_lifecycle::State & /* previous_state */)
 {
+  if (!waitForWorker())
+  {
+    return CallbackReturn::ERROR;
+  }
   disconnect();
   return CallbackReturn::SUCCESS;
 }
@@ -456,9 +483,14 @@ CallbackReturn KortexMultiInterfaceHardware::on_cleanup(
 CallbackReturn KortexMultiInterfaceHardware::on_shutdown(
   const rclcpp_lifecycle::State & /* previous_state */)
 {
+  if (!waitForWorker())
+  {
+    return CallbackReturn::ERROR;
+  }
   if (connected_)
   {
     setSingleLevelServoing();
+    arm_mode_ = k_api::Base::ServoingMode::SINGLE_LEVEL_SERVOING;
   }
   disconnect();
   return CallbackReturn::SUCCESS;
@@ -471,22 +503,14 @@ CallbackReturn KortexMultiInterfaceHardware::on_error(
     get_logger(), "Error in state '%s'. Closing the connection to the robot.",
     previous_state.label().c_str());
 
+  // on_error() can run in the real-time loop. The worker makes the TCP calls.
+  std::uint32_t requests = DISCONNECT;
   if (connected_ && arm_mode_ == k_api::Base::ServoingMode::LOW_LEVEL_SERVOING)
   {
-    // Short timeout, the connection can be broken
-    try
-    {
-      auto servoing_mode = k_api::Base::ServoingModeInformation();
-      servoing_mode.set_servoing_mode(k_api::Base::ServoingMode::SINGLE_LEVEL_SERVOING);
-      base_.SetServoingMode(servoing_mode, 0, {false, 0, 100});
-      arm_mode_ = k_api::Base::ServoingMode::SINGLE_LEVEL_SERVOING;
-    }
-    catch (const std::exception & ex)
-    {
-      RCLCPP_ERROR(get_logger(), "Could not set single level servoing: %s", ex.what());
-    }
+    requests |= LEAVE_LOW_LEVEL;
   }
-  disconnect();
+  arm_mode_ = k_api::Base::ServoingMode::SINGLE_LEVEL_SERVOING;
+  requestWorker(requests);
 
   // The controllers are stopped without a mode switch, so start again from no controller
   joint_based_controller_running_ = twist_controller_running_ = gripper_controller_running_ =
@@ -500,7 +524,7 @@ CallbackReturn KortexMultiInterfaceHardware::on_error(
   block_write = false;
   active_ = false;
 
-  // The hardware goes to unconfigured. on_configure connects again.
+  // The hardware goes to unconfigured. on_configure waits for the worker and connects again.
   return CallbackReturn::SUCCESS;
 }
 
@@ -548,8 +572,74 @@ void KortexMultiInterfaceHardware::setSingleLevelServoing()
 {
   auto servoing_mode = k_api::Base::ServoingModeInformation();
   servoing_mode.set_servoing_mode(k_api::Base::ServoingMode::SINGLE_LEVEL_SERVOING);
-  base_.SetServoingMode(servoing_mode);
-  arm_mode_ = k_api::Base::ServoingMode::SINGLE_LEVEL_SERVOING;
+  base_.SetServoingMode(servoing_mode, 0, {false, 0, 1000});
+}
+
+void KortexMultiInterfaceHardware::requestWorker(std::uint32_t requests)
+{
+  // No lock and no allocation: safe in the real-time loop. A missed wake-up costs at most one
+  // poll period of the worker.
+  worker_requests_.fetch_or(requests);
+  worker_cv_.notify_one();
+}
+
+bool KortexMultiInterfaceHardware::waitForWorker()
+{
+  std::unique_lock<std::mutex> lock(worker_mutex_);
+  const bool idle = worker_cv_.wait_for(
+    lock, WORKER_WAIT_TIMEOUT, [this]() { return worker_requests_ == 0 && !worker_busy_; });
+  if (!idle)
+  {
+    RCLCPP_ERROR(get_logger(), "The worker thread did not finish its robot calls in time.");
+  }
+  return idle;
+}
+
+void KortexMultiInterfaceHardware::runWorker()
+{
+  while (true)
+  {
+    std::uint32_t requests = 0;
+    {
+      std::unique_lock<std::mutex> lock(worker_mutex_);
+      worker_cv_.wait_for(
+        lock, WORKER_POLL_PERIOD, [this]() { return worker_requests_ != 0 || worker_stop_; });
+      // Take the requests and mark busy in one step, so waitForWorker() never sees idle while a
+      // request runs
+      requests = worker_requests_.exchange(0);
+      if (requests == 0 && worker_stop_)
+      {
+        return;
+      }
+      worker_busy_ = requests != 0;
+    }
+    if (requests == 0)
+    {
+      continue;
+    }
+
+    if (requests & LEAVE_LOW_LEVEL)
+    {
+      try
+      {
+        setSingleLevelServoing();
+      }
+      catch (const std::exception & ex)
+      {
+        RCLCPP_ERROR(get_logger(), "Could not set single level servoing: %s", ex.what());
+      }
+    }
+    if (requests & DISCONNECT)
+    {
+      disconnect();
+    }
+
+    {
+      std::lock_guard<std::mutex> lock(worker_mutex_);
+      worker_busy_ = false;
+    }
+    worker_cv_.notify_all();
+  }
 }
 
 void KortexMultiInterfaceHardware::disconnect()
@@ -891,6 +981,12 @@ CallbackReturn KortexMultiInterfaceHardware::on_activate(
 {
   RCLCPP_INFO(get_logger(), "Activating KortexMultiInterfaceHardware...");
 
+  // An on_deactivate() before can still set single level servoing in the worker
+  if (!waitForWorker())
+  {
+    return CallbackReturn::ERROR;
+  }
+
   // low level servoing on activation
   servoing_mode_hw_.set_servoing_mode(Kinova::Api::Base::LOW_LEVEL_SERVOING);
   arm_mode_ = Kinova::Api::Base::LOW_LEVEL_SERVOING;
@@ -979,9 +1075,11 @@ CallbackReturn KortexMultiInterfaceHardware::on_deactivate(
   RCLCPP_INFO(get_logger(), "Deactivating KortexMultiInterfaceHardware...");
   active_ = false;
 
-  // Set back the servoing mode to Single Level Servoing.
-  // The connection stays open until on_cleanup, so the hardware can be activated again.
-  setSingleLevelServoing();
+  // Set back the servoing mode to Single Level Servoing. on_deactivate() can run in the
+  // real-time loop, so the worker makes the TCP call. The connection stays open until
+  // on_cleanup, so the hardware can be activated again.
+  arm_mode_ = k_api::Base::ServoingMode::SINGLE_LEVEL_SERVOING;
+  requestWorker(LEAVE_LOW_LEVEL);
 
   RCLCPP_INFO(get_logger(), "KortexMultiInterfaceHardware successfully deactivated!");
 

@@ -27,11 +27,15 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -82,6 +86,7 @@ class KortexMultiInterfaceHardware : public hardware_interface::SystemInterface
 {
 public:
   KortexMultiInterfaceHardware();
+  ~KortexMultiInterfaceHardware() override;
 
   RCLCPP_SHARED_PTR_DEFINITIONS(KortexMultiInterfaceHardware);
 
@@ -166,6 +171,22 @@ private:
   static constexpr int MAX_REPLIES_PER_READ = 8;
   // True when active: write() sends the frames. When inactive, read() requests the feedback.
   std::atomic<bool> active_ = false;
+
+  // Worker thread for the TCP calls of on_deactivate() and on_error(), which can run in the
+  // real-time loop. They set request bits; the worker makes the calls.
+  enum WorkerRequest : std::uint32_t
+  {
+    LEAVE_LOW_LEVEL = 1u << 0,
+    DISCONNECT = 1u << 1,
+  };
+  static constexpr std::chrono::milliseconds WORKER_POLL_PERIOD{10};
+  static constexpr std::chrono::seconds WORKER_WAIT_TIMEOUT{10};
+  std::thread worker_;
+  std::mutex worker_mutex_;
+  std::condition_variable worker_cv_;
+  std::atomic<std::uint32_t> worker_requests_ = 0;
+  bool worker_busy_ = false;  // Guarded by worker_mutex_
+  bool worker_stop_ = false;  // Guarded by worker_mutex_
   std::vector<double> arm_commands_positions_;
   std::vector<double> arm_commands_velocities_;
   std::vector<double> arm_commands_efforts_;
@@ -273,6 +294,11 @@ private:
   void disconnect();
   // Run a blocking call on the UDP connection. Not for the real-time loop.
   void callWithUdpReceive(const std::function<void()> & call);
+  // Give requests to the worker. Real-time safe.
+  void requestWorker(std::uint32_t requests);
+  // Wait until the worker has done all requests. Not for the real-time loop.
+  bool waitForWorker();
+  void runWorker();
 };
 
 }  // namespace kortex_driver
