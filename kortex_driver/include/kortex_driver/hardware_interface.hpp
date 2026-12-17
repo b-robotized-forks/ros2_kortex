@@ -323,6 +323,7 @@ private:
   void sendTwistCommand();
   void incrementId();
   void sendJointCommands();
+  void sendHoldCommand();
   void prepareCommands();
   void sendGripperCommand(
     k_api::Base::ServoingMode arm_mode, double position, double velocity, double force);

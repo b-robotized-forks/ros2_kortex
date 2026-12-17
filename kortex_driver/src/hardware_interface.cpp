@@ -1539,6 +1539,11 @@ return_type KortexMultiInterfaceHardware::write(
         // send commands to the joints
         sendJointCommands();
       }
+      else if (gripper_controller_running_ && use_internal_bus_gripper_comm_)
+      {
+        // The gripper command goes in the same frame as the joint commands
+        sendHoldCommand();
+      }
       else
       {
         // Keep alive mode - no controller active
@@ -1589,6 +1594,18 @@ void KortexMultiInterfaceHardware::sendJointCommands()
 
   prepareCommands();
 
+  sendCyclicCommand();
+}
+
+void KortexMultiInterfaceHardware::sendHoldCommand()
+{
+  incrementId();
+  // Keep the joint positions of the last frame: the actuators already hold them, so the arm does
+  // not move. Only the gripper command changes.
+  for (int i = 0; i < base_command_.actuators_size(); ++i)
+  {
+    base_command_.mutable_actuators(i)->set_command_id(base_command_.frame_id());
+  }
   sendCyclicCommand();
 }
 
