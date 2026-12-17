@@ -1187,6 +1187,10 @@ void KortexMultiInterfaceHardware::applySwitch(std::uint32_t requests)
   {
     gripper_controller_running_ = false;
     gripper_command_position_ = gripper_position_;
+    // The next gripper controller can claim only the position: start it with the default speed
+    // and force
+    gripper_speed_command_ = gripper_command_max_velocity_;
+    gripper_force_command_ = gripper_command_max_force_;
   }
   if (requests & STOP_FAULT)
   {
@@ -1263,6 +1267,9 @@ CallbackReturn KortexMultiInterfaceHardware::on_activate(
 
   // to radians
   gripper_command_position_ = gripper_initial_position / 100.0 * 0.81;
+  // Default speed and force, not the values of an earlier activation
+  gripper_speed_command_ = gripper_command_max_velocity_;
+  gripper_force_command_ = gripper_command_max_force_;
 
   // Initialize interconnect command to current gripper position.
   base_command_.mutable_interconnect()->mutable_command_id()->set_identifier(0);
