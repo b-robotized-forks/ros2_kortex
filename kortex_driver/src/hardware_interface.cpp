@@ -592,6 +592,8 @@ CallbackReturn KortexMultiInterfaceHardware::connect()
 
   // First feedback, read() also uses it in the inactive state
   callWithUdpReceive([this]() { feedback_ = kortex_->base_cyclic.RefreshFeedback(); });
+  // No gripper velocity from a position of an earlier connection
+  gripper_position_ = std::numeric_limits<double>::quiet_NaN();
   // Frames of an earlier connection get no reply. Start with age 0.
   newest_seq_ = sent_seq_;
 
@@ -1334,7 +1336,7 @@ CallbackReturn KortexMultiInterfaceHardware::on_deactivate(
 }
 
 return_type KortexMultiInterfaceHardware::read(
-  const rclcpp::Time & /*time*/, const rclcpp::Duration & /*period*/)
+  const rclcpp::Time & /*time*/, const rclcpp::Duration & period)
 {
   // Take the replies in the socket. processReceive(0) does not wait. The reply callback
   // counts each reply, so stop when a call brings no new reply.
@@ -1360,7 +1362,7 @@ return_type KortexMultiInterfaceHardware::read(
   in_fault_ = (feedback_.base().active_state() == Kinova::Api::Common::ArmState::ARMSTATE_IN_FAULT);
 
   // read gripper state
-  readGripperPosition();
+  readGripperState(period.seconds());
 
   for (std::size_t i = 0; i < actuator_count_; i++)
   {
@@ -1406,15 +1408,36 @@ return_type KortexMultiInterfaceHardware::read(
   return return_type::OK;
 }
 
-void KortexMultiInterfaceHardware::readGripperPosition()
+void KortexMultiInterfaceHardware::readGripperState(double period)
 {
+  if (!use_internal_bus_gripper_comm_)
+  {
+    return;
+  }
   // max joint angle = 0.81 for robotiq_2f_85
   // TODO(anyone) read in as parameter from kortex_controllers.yaml
-  if (use_internal_bus_gripper_comm_)
+  const double position =
+    feedback_.interconnect().gripper_feedback().motor()[0].position() / 100.0 * 0.81;  // rad
+
+  // The robot does not send a gripper velocity in rad/s. Without it, the gripper controller
+  // detects a stall after stall_timeout, also while the gripper moves.
+  gripper_time_since_change_ =
+    std::min(gripper_time_since_change_ + period, GRIPPER_STOPPED_TIMEOUT);
+  if (std::isnan(gripper_position_))
   {
-    gripper_position_ =
-      feedback_.interconnect().gripper_feedback().motor()[0].position() / 100.0 * 0.81;  // rad
+    gripper_velocity_ = 0.0;
+    gripper_time_since_change_ = 0.0;
   }
+  else if (position != gripper_position_ && gripper_time_since_change_ > 0.0)
+  {
+    gripper_velocity_ = (position - gripper_position_) / gripper_time_since_change_;  // rad/s
+    gripper_time_since_change_ = 0.0;
+  }
+  else if (gripper_time_since_change_ >= GRIPPER_STOPPED_TIMEOUT)
+  {
+    gripper_velocity_ = 0.0;
+  }
+  gripper_position_ = position;
 }
 
 void KortexMultiInterfaceHardware::writeStateInterfaces()

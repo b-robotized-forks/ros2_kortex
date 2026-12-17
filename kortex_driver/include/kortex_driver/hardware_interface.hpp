@@ -225,6 +225,12 @@ private:
   double gripper_command_max_force_ = 0.0;
   double gripper_position_ = 0.0;
   double gripper_velocity_ = 0.0;
+  // The gripper position changes about every 13 ms, in steps of about 0.0036 rad. The velocity
+  // is the position change divided by the time since the last change.
+  double gripper_time_since_change_ = 0.0;
+  // Velocity 0 after this time without a position change. At the slowest gripper speed
+  // (20 mm/s in the Robotiq 2F-85 data sheet) the position changes about every 20 ms.
+  static constexpr double GRIPPER_STOPPED_TIMEOUT = 0.1;  // s
   double gripper_force_command_ = 0.0;
   double gripper_speed_command_ = 0.0;
 
@@ -321,7 +327,7 @@ private:
   void sendGripperCommand(
     k_api::Base::ServoingMode arm_mode, double position, double velocity, double force);
 
-  void readGripperPosition();
+  void readGripperState(double period);
   void writeStateInterfaces();
   void readCommandInterfaces();
   void writeCommandInterfaces();
