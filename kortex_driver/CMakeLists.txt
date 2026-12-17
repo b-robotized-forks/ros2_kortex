@@ -28,17 +28,24 @@ find_package(rclcpp REQUIRED)
 find_package(kortex_api REQUIRED)
 find_package(realtime_tools REQUIRED)
 
+# Kortex API version: the archive URLs and the firmware check in on_configure use it
+set(KORTEX_API_VERSION_MAJOR 2)
+set(KORTEX_API_VERSION_MINOR 8)
+set(KORTEX_API_VERSION_PATCH 0)
+set(KORTEX_API_VERSION
+  "${KORTEX_API_VERSION_MAJOR}.${KORTEX_API_VERSION_MINOR}.${KORTEX_API_VERSION_PATCH}")
+
 #Current: only support Linux x86_64 and aarch64
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64")
   FetchContent_Declare(
     kinova_binary_api
-    URL https://artifactory.kinovaapps.com:443/artifactory/generic-public/kortex/API/2.8.0/linux_aarch64_gcc_7.4.zip
+    URL https://artifactory.kinovaapps.com:443/artifactory/generic-public/kortex/API/${KORTEX_API_VERSION}/linux_aarch64_gcc_7.4.zip
     URL_HASH SHA256=b16b184424724486664f4430fd6e43a8da703ed4b46dfdb25f5e36b8ac4732ae
   )
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
   FetchContent_Declare(
     kinova_binary_api
-    URL https://artifactory.kinovaapps.com:443/artifactory/generic-public/kortex/API/2.8.0/linux_x86-64_gcc_5.4.zip
+    URL https://artifactory.kinovaapps.com:443/artifactory/generic-public/kortex/API/${KORTEX_API_VERSION}/linux_x86-64_gcc_5.4.zip
     URL_HASH SHA256=3c5cbb273b366c5b7cc277abed29574b38b4d2c2ce02877178290adbb76d7c3c
   )
 else()
@@ -72,6 +79,14 @@ target_include_directories(
   ${PROJECT_NAME}
   PRIVATE
   include
+)
+# The version.h of the Kortex API has a generic name and include guard: do not include it
+target_compile_definitions(
+  ${PROJECT_NAME}
+  PRIVATE
+  KORTEX_API_VERSION="${KORTEX_API_VERSION}"
+  KORTEX_API_VERSION_MAJOR=${KORTEX_API_VERSION_MAJOR}
+  KORTEX_API_VERSION_MINOR=${KORTEX_API_VERSION_MINOR}
 )
 # kortex_api is the headers for the Kortex API
 ament_target_dependencies(

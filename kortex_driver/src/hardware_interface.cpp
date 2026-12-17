@@ -45,8 +45,6 @@
 #include "rclcpp/rclcpp.hpp"
 #include "realtime_tools/realtime_helpers.hpp"
 
-#include "version.h"  // NOLINT(build/include_subdir): Kortex API header
-
 namespace
 {
 // Sets the SCHED_FIFO priority, the CPU cores and the name of the current thread, and restores the
@@ -662,15 +660,16 @@ CallbackReturn KortexMultiInterfaceHardware::on_error(
 
 void KortexMultiInterfaceHardware::checkFirmwareVersion()
 {
-  const int api_major = std::stoi(PROJECT_VER_MAJOR);
-  const int api_minor = std::stoi(PROJECT_VER_MINOR);
+  // Set by CMakeLists.txt
+  const int api_major = KORTEX_API_VERSION_MAJOR;
+  const int api_minor = KORTEX_API_VERSION_MINOR;
   try
   {
     const auto versions = kortex_->base.GetFirmwareBundleVersions();
     const auto & firmware = versions.main_bundle_version();
     RCLCPP_INFO(
-      get_logger(), "Kortex API version is '%s', robot firmware version is '%s'.", PROJECT_VER,
-      firmware.c_str());
+      get_logger(), "Kortex API version is '%s', robot firmware version is '%s'.",
+      KORTEX_API_VERSION, firmware.c_str());
     for (const auto & component : versions.components_versions())
     {
       RCLCPP_DEBUG(
@@ -691,7 +690,7 @@ void KortexMultiInterfaceHardware::checkFirmwareVersion()
         get_logger(),
         "Robot firmware '%s' is older than the Kortex API '%s' of this driver. Update the robot "
         "to firmware %d.%d.x (Kinova Web App, Upgrade page).",
-        firmware.c_str(), PROJECT_VER, api_major, api_minor);
+        firmware.c_str(), KORTEX_API_VERSION, api_major, api_minor);
     }
   }
   catch (const std::exception & ex)
