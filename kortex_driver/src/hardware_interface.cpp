@@ -1413,15 +1413,15 @@ return_type KortexMultiInterfaceHardware::read(
 {
   if (!use_test_interfaces_)
   {
-    return readFromRobot();
+    return readFromRobot(period.seconds());
   }
   const auto start = std::chrono::steady_clock::now();
-  const return_type result = readFromRobot();
+  const return_type result = readFromRobot(period.seconds());
   updateReadStats(start);
   return result;
 }
 
-return_type KortexMultiInterfaceHardware::readFromRobot()
+return_type KortexMultiInterfaceHardware::readFromRobot(double period)
 {
   // Take the replies in the socket. processReceive(0) does not wait. The reply callback
   // counts each reply, so stop when a call brings no new reply.
@@ -1461,7 +1461,7 @@ return_type KortexMultiInterfaceHardware::readFromRobot()
   in_fault_ = (feedback_.base().active_state() == Kinova::Api::Common::ArmState::ARMSTATE_IN_FAULT);
 
   // read gripper state
-  readGripperState(period.seconds());
+  readGripperState(period);
 
   for (std::size_t i = 0; i < actuator_count_; i++)
   {
@@ -1655,6 +1655,7 @@ return_type KortexMultiInterfaceHardware::writeToRobot()
       }
       else if (gripper_controller_running_ && use_internal_bus_gripper_comm_)
       {
+        setWriteBranch(WriteBranch::GRIPPER_ONLY);
         // The gripper command goes in the same frame as the joint commands
         sendHoldCommand();
       }
