@@ -134,7 +134,8 @@ enum class WriteBranch : std::uint8_t
   LOW_LEVEL_IDLE = 5,
   UNSUPPORTED_STATE = 6,
   IN_FAULT = 7,
-  FAULT_RESET = 8,  // the worker resets the faults: write() sends only feedback requests
+  FAULT_RESET = 8,   // the worker resets the faults: write() sends only feedback requests
+  GRIPPER_ONLY = 9,  // low level, no joint controller: hold frame with the gripper command
 };
 
 class KortexMultiInterfaceHardware : public hardware_interface::SystemInterface
@@ -427,7 +428,7 @@ private:
   double overrun_period_us_ = 1500.0;
 
   /// read() and write() without the statistics
-  return_type readFromRobot();
+  return_type readFromRobot(double period);
   return_type writeToRobot();
   /// Set the statistics states to 0.
   void resetStats();
