@@ -723,6 +723,7 @@ CallbackReturn KortexMultiInterfaceHardware::on_error(
   switch_requests_ = 0;
   active_ = false;
   fault_reset_running_ = false;
+  clearTestInjections();
 
   // The hardware goes to unconfigured. on_configure waits for the worker and connects again.
   return CallbackReturn::SUCCESS;
@@ -1437,8 +1438,7 @@ CallbackReturn KortexMultiInterfaceHardware::on_activate(
   }
   // An activation starts without injection. After a fault deactivation, the test controller is
   // inactive and cannot clear the injection.
-  test_commands_.fill(std::numeric_limits<double>::quiet_NaN());
-  test_commands_last_.fill(std::numeric_limits<double>::quiet_NaN());
+  clearTestInjections();
   writeStateInterfaces();
   writeCommandInterfaces();
 
@@ -1456,6 +1456,9 @@ CallbackReturn KortexMultiInterfaceHardware::on_deactivate(
 {
   RCLCPP_INFO(get_logger(), "Deactivating KortexMultiInterfaceHardware...");
   active_ = false;
+  // The test controller stops with the hardware and cannot clear an injection any more.
+  // read() still sends a frame in each cycle of the inactive state, so a UDP delay would go on.
+  clearTestInjections();
 
   // Set back the servoing mode to Single Level Servoing. on_deactivate() can run in the
   // real-time loop, so the worker makes the TCP call. The connection stays open until
@@ -1904,6 +1907,14 @@ void KortexMultiInterfaceHardware::sendTwistCommand()
   kortex_->base.SendTwistCommand(k_api_twist_command_);
 }
 
+void KortexMultiInterfaceHardware::clearTestInjections()
+{
+  test_commands_.fill(std::numeric_limits<double>::quiet_NaN());
+  test_commands_last_.fill(std::numeric_limits<double>::quiet_NaN());
+  remaining_udp_exceptions_ = 0;
+  remaining_udp_delay_frames_ = 0;
+}
+
 void KortexMultiInterfaceHardware::applyTestInjection()
 {
   if (!use_test_interfaces_)
@@ -1930,6 +1941,10 @@ void KortexMultiInterfaceHardware::applyTestInjection()
     if (i == INJECT_UDP_EXCEPTION)
     {
       remaining_udp_exceptions_ = count;
+    }
+    else if (i == INJECT_UDP_DELAY_US)
+    {
+      remaining_udp_delay_frames_ = count > 0 ? UDP_DELAY_FRAMES : 0;
     }
     else if (i == INJECT_TCP_EXCEPTION)
     {
@@ -1971,8 +1986,9 @@ void KortexMultiInterfaceHardware::injectUdpFault()
   }
 
   const double delay_us = test_commands_[INJECT_UDP_DELAY_US];
-  if (!std::isnan(delay_us) && delay_us > 0.0)
+  if (remaining_udp_delay_frames_ > 0 && !std::isnan(delay_us) && delay_us > 0.0)
   {
+    --remaining_udp_delay_frames_;
     // Busy wait: a late frame keeps the real-time thread busy
     const auto end =
       std::chrono::steady_clock::now() + std::chrono::microseconds(static_cast<int64_t>(delay_us));

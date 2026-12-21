@@ -91,7 +91,8 @@ enum TestCommand : std::size_t
   INJECT_ACTUATOR_FAULT,  // overrides fault_bank_a of the first actuator
   INJECT_BASE_FAULT,      // overrides fault_bank_a of the base
   INJECT_UDP_EXCEPTION,   // next N cyclic (UDP) frames are not sent; armed when the value changes
-  INJECT_UDP_DELAY_US,    // busy wait before each cyclic (UDP) frame
+  INJECT_UDP_DELAY_US,    // busy wait before the next UDP_DELAY_FRAMES cyclic (UDP) frames;
+                          // armed when the value changes
   INJECT_TCP_EXCEPTION,   // next N TCP calls throw; armed when the value changes
   INJECT_PREPARE_ERROR,   // prepare_command_mode_switch returns ERROR when > 0
   RESET_STATS,            // a change of the value sets the statistics states to 0
@@ -237,6 +238,9 @@ private:
   std::vector<int> kortex_threads_cpus_;
   // Maximum calls of processReceive() in one read()
   static constexpr int MAX_REPLIES_PER_READ = 8;
+  // Frames delayed by one INJECT_UDP_DELAY_US command (1 s at 1 kHz). The limit ends the
+  // overload also when the test controller cannot clear the command any more.
+  static constexpr int UDP_DELAY_FRAMES = 1000;
   // True when active: write() sends the frames. When inactive, read() requests the feedback.
   std::atomic<bool> active_ = false;
 
@@ -418,6 +422,7 @@ private:
   std::array<double, TEST_COMMAND_COUNT> test_commands_last_;
   std::array<double, TEST_STATE_COUNT> test_states_;
   int remaining_udp_exceptions_ = 0;                  // Real-time loop only
+  int remaining_udp_delay_frames_ = 0;                // Real-time loop only
   std::atomic<int> remaining_tcp_exceptions_ = 0;     // TCP calls also run in the worker
   std::atomic<std::uint64_t> caught_exceptions_ = 0;  // Counted in the RT loop and the worker
   WriteBranch branch_at_injection_ = WriteBranch::NONE;
@@ -436,6 +441,9 @@ private:
   /// Update the duration and period statistics at the start and the end of read().
   void updateReadStats(std::chrono::steady_clock::time_point start);
 
+  /// Switch off all injections of the real-time loop. The TCP exception counter stays: it
+  /// ends by itself, and an injected TCP failure of on_deactivate runs later in the worker.
+  void clearTestInjections();
   /// Detect changed test commands and override the feedback with the injected values.
   void applyTestInjection();
   /// Busy wait or throw before a cyclic (UDP) frame, if injected.
