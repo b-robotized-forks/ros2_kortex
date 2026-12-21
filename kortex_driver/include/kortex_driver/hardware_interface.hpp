@@ -134,8 +134,9 @@ enum class WriteBranch : std::uint8_t
   LOW_LEVEL_IDLE = 5,
   UNSUPPORTED_STATE = 6,
   IN_FAULT = 7,
-  FAULT_RESET = 8,   // the worker resets the faults: write() sends only feedback requests
-  GRIPPER_ONLY = 9,  // low level, no joint controller: hold frame with the gripper command
+  FAULT_RESET = 8,        // the worker resets the faults: write() sends only feedback requests
+  GRIPPER_ONLY = 9,       // low level, no joint controller: hold frame with the gripper command
+  FAULT_DEACTIVATE = 10,  // robot fault: write() returns DEACTIVATE
 };
 
 class KortexMultiInterfaceHardware : public hardware_interface::SystemInterface

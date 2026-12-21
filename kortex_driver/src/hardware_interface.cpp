@@ -1675,6 +1675,8 @@ return_type KortexMultiInterfaceHardware::writeToRobot()
   if (robot_fault_)
   {
     RCLCPP_ERROR(get_logger(), "Robot fault: the hardware is deactivated.");
+    setWriteBranch(WriteBranch::FAULT_DEACTIVATE);
+    checkTestReaction();
     return return_type::DEACTIVATE;
   }
 
