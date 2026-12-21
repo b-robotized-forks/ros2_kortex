@@ -143,6 +143,26 @@ bool parse_major_minor(const std::string & version, int & major, int & minor)
 {
   return std::sscanf(version.c_str(), "%d.%d", &major, &minor) == 2;
 }
+
+// A robot fault: arm in fault, or a fault bit of the base or of an actuator. SERVOING_READY is
+// not a fault.
+bool hasRobotFault(const k_api::BaseCyclic::Feedback & feedback)
+{
+  if (
+    feedback.base().active_state() == k_api::Common::ARMSTATE_IN_FAULT ||
+    feedback.base().fault_bank_a() != 0 || feedback.base().fault_bank_b() != 0)
+  {
+    return true;
+  }
+  for (int i = 0; i < feedback.actuators_size(); ++i)
+  {
+    if (feedback.actuators(i).fault_bank_a() != 0 || feedback.actuators(i).fault_bank_b() != 0)
+    {
+      return true;
+    }
+  }
+  return false;
+}
 }  // namespace
 
 namespace kortex_driver
@@ -1224,6 +1244,35 @@ void KortexMultiInterfaceHardware::applySwitch(std::uint32_t requests)
   writeCommandInterfaces();
 }
 
+bool KortexMultiInterfaceHardware::clearFaults()
+{
+  try
+  {
+    kortex_->base.ClearFaults();
+  }
+  catch (k_api::KDetailedException & ex)
+  {
+    RCLCPP_WARN(get_logger(), "Could not clear the robot faults: %s", ex.what());
+  }
+  // The arm state changes a short time after ClearFaults
+  constexpr int MAX_CHECKS = 100;
+  for (int i = 0; i < MAX_CHECKS; ++i)
+  {
+    k_api::BaseCyclic::Feedback feedback;
+    callWithUdpReceive([&]() { feedback = kortex_->base_cyclic.RefreshFeedback(); });
+    if (!hasRobotFault(feedback))
+    {
+      return true;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  RCLCPP_ERROR(
+    get_logger(),
+    "The robot is still in fault. Remove the cause (for example release the e-stop), then "
+    "activate the hardware again.");
+  return false;
+}
+
 CallbackReturn KortexMultiInterfaceHardware::on_activate(
   const rclcpp_lifecycle::State & /* previous_state */)
 {
@@ -1238,6 +1287,13 @@ CallbackReturn KortexMultiInterfaceHardware::on_activate(
   fault_reset_running_ = false;
   gripper_target_ = NO_CMD;
   gripper_target_sent_ = NO_CMD;
+
+  // A robot fault deactivates the hardware: clear it before the activation
+  if (!clearFaults())
+  {
+    return CallbackReturn::FAILURE;
+  }
+  robot_fault_ = false;
 
   // low level servoing on activation
   servoing_mode_hw_.set_servoing_mode(Kinova::Api::Base::LOW_LEVEL_SERVOING);
@@ -1396,6 +1452,7 @@ return_type KortexMultiInterfaceHardware::read(
 
   // add mode that can't be easily reached
   in_fault_ += (feedback_.base().active_state() == k_api::Common::ARMSTATE_SERVOING_READY);
+  robot_fault_ = hasRobotFault(feedback_);
 
   writeStateInterfaces();
 
@@ -1499,6 +1556,14 @@ return_type KortexMultiInterfaceHardware::write(
     reset_fault_async_success_ = result;
     set_command(reset_fault_async_success_handle_, reset_fault_async_success_, false);
     fault_reset_running_ = false;
+  }
+
+  // A robot fault deactivates the hardware and so stops the controllers. The next activation
+  // clears the fault and starts the controllers from the measured position: no jump.
+  if (robot_fault_)
+  {
+    RCLCPP_ERROR(get_logger(), "Robot fault: the hardware is deactivated.");
+    return return_type::DEACTIVATE;
   }
 
   if (in_fault_ == 0.0)

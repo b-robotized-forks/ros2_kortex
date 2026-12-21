@@ -303,6 +303,8 @@ private:
   double reset_fault_cmd_;
   double reset_fault_async_success_;
   double in_fault_;
+  // Robot fault in the last feedback: write() deactivates the hardware
+  bool robot_fault_ = false;
 
   // Name of each state interface and the member that holds its value
   std::vector<std::pair<std::string, double *>> state_values_;
@@ -346,6 +348,8 @@ private:
   // Wait until the worker has done all requests. Not for the real-time loop.
   bool waitForWorker();
   void runWorker();
+  // Clear the robot faults and wait until the feedback shows none. Not for the real-time loop.
+  bool clearFaults();
   // Worker jobs
   void resetFault(k_api::Base::ServoingMode servoing_mode);
   void sendGripperTarget();
