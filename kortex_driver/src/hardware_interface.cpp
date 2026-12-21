@@ -1435,6 +1435,10 @@ CallbackReturn KortexMultiInterfaceHardware::on_activate(
     }
     arm_joints_control_level_[i] = integration_lvl_t::UNDEFINED;
   }
+  // An activation starts without injection. After a fault deactivation, the test controller is
+  // inactive and cannot clear the injection.
+  test_commands_.fill(std::numeric_limits<double>::quiet_NaN());
+  test_commands_last_.fill(std::numeric_limits<double>::quiet_NaN());
   writeStateInterfaces();
   writeCommandInterfaces();
 
@@ -1546,6 +1550,12 @@ return_type KortexMultiInterfaceHardware::readFromRobot(double period)
   // add mode that can't be easily reached
   in_fault_ += (feedback_.base().active_state() == k_api::Common::ARMSTATE_SERVOING_READY);
   robot_fault_ = hasRobotFault(feedback_);
+  if (robot_fault_ && !fault_reset_running_)
+  {
+    // Set here: write() deactivates the controllers in this cycle, the states are published now
+    setWriteBranch(WriteBranch::FAULT_DEACTIVATE);
+    checkTestReaction();
+  }
 
   test_states_[ARM_STATE] = static_cast<double>(feedback_.base().active_state());
   test_states_[SERVOING_MODE] = static_cast<double>(arm_mode_.load());
@@ -1675,8 +1685,6 @@ return_type KortexMultiInterfaceHardware::writeToRobot()
   if (robot_fault_)
   {
     RCLCPP_ERROR(get_logger(), "Robot fault: the hardware is deactivated.");
-    setWriteBranch(WriteBranch::FAULT_DEACTIVATE);
-    checkTestReaction();
     return return_type::DEACTIVATE;
   }
 
