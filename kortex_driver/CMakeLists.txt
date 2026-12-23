@@ -89,12 +89,12 @@ target_compile_definitions(
   KORTEX_API_VERSION_MINOR=${KORTEX_API_VERSION_MINOR}
 )
 # kortex_api is the headers for the Kortex API
-ament_target_dependencies(
+target_include_directories(${PROJECT_NAME} SYSTEM PRIVATE ${kortex_api_INCLUDE_DIRS})
+target_link_libraries(
   ${PROJECT_NAME}
-  SYSTEM kortex_api
-  hardware_interface
-  pluginlib
-  rclcpp
+  hardware_interface::hardware_interface
+  pluginlib::pluginlib
+  rclcpp::rclcpp
 )
 
 pluginlib_export_plugin_description_file(hardware_interface hardware_interface_plugin.xml)
