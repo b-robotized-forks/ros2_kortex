@@ -503,6 +503,32 @@ CallbackReturn KortexMultiInterfaceHardware::on_init(
   {
     overrun_period_us_ = 1.5e6 / get_hardware_info().rw_rate;
   }
+
+  // Optional cycle statistics in the log: window length (0: off) and limit of read() to the end
+  // of write() (0: one hardware period)
+  const std::string statistics_log_period = get_parameter("statistics_log_period_s");
+  const std::string statistics_cycle_limit = get_parameter("statistics_cycle_limit_us");
+  const double log_period_s =
+    statistics_log_period.empty() ? 0.0 : std::stod(statistics_log_period);
+  double cycle_limit_us = statistics_cycle_limit.empty() ? 0.0 : std::stod(statistics_cycle_limit);
+  if (log_period_s < 0.0 || cycle_limit_us < 0.0)
+  {
+    RCLCPP_ERROR(
+      get_logger(), "Incorrect statistics_log_period_s '%f' or statistics_cycle_limit_us '%f'!",
+      log_period_s, cycle_limit_us);
+    return CallbackReturn::ERROR;
+  }
+  if (cycle_limit_us == 0.0)
+  {
+    cycle_limit_us = overrun_period_us_ / 1.5;
+  }
+  cycle_stats_.configure(log_period_s, cycle_limit_us, overrun_period_us_);
+  if (cycle_stats_.enabled())
+  {
+    RCLCPP_INFO(
+      get_logger(), "Cycle statistics in the log every %.1f s, cycle limit %.0f us", log_period_s,
+      cycle_limit_us);
+  }
   if (use_test_interfaces_)
   {
     RCLCPP_WARN(
@@ -658,6 +684,7 @@ CallbackReturn KortexMultiInterfaceHardware::connect()
 
   // read() was not called while unconfigured: do not count that time as a period
   last_read_start_ = {};
+  cycle_stats_.restart();
   // First feedback, read() also uses it in the inactive state
   callWithUdpReceive([this]() { feedback_ = kortex_->base_cyclic.RefreshFeedback(); });
   // No gripper velocity from a position of an earlier connection
@@ -815,6 +842,10 @@ void KortexMultiInterfaceHardware::runWorker()
         return;
       }
       worker_busy_ = requests != 0;
+    }
+    if (const auto statistics = cycle_stats_.takeWindow())
+    {
+      RCLCPP_INFO(get_logger(), "%s", statistics->c_str());
     }
     if (requests == 0)
     {
@@ -1474,13 +1505,21 @@ CallbackReturn KortexMultiInterfaceHardware::on_deactivate(
 return_type KortexMultiInterfaceHardware::read(
   const rclcpp::Time & /*time*/, const rclcpp::Duration & period)
 {
-  if (!use_test_interfaces_)
+  if (!use_test_interfaces_ && !cycle_stats_.enabled())
   {
     return readFromRobot(period.seconds());
   }
   const auto start = std::chrono::steady_clock::now();
   const return_type result = readFromRobot(period.seconds());
-  updateReadStats(start);
+  const auto end = std::chrono::steady_clock::now();
+  if (use_test_interfaces_)
+  {
+    updateReadStats(start, end);
+  }
+  if (cycle_stats_.enabled())
+  {
+    cycle_stats_.addRead(start, end, {sent_seq_, replies_, caught_exceptions_.load()});
+  }
   return result;
 }
 
@@ -1503,6 +1542,7 @@ return_type KortexMultiInterfaceHardware::readFromRobot(double period)
   // One frame goes out in each cycle, so the frames without a reply are the age in cycles
   const std::uint64_t feedback_age = sent_seq_ - newest_seq_;
   test_states_[FEEDBACK_AGE] = static_cast<double>(feedback_age);
+  cycle_stats_.addFeedbackAge(feedback_age);
   test_states_[MAX_FEEDBACK_AGE] =
     std::max(test_states_[MAX_FEEDBACK_AGE], static_cast<double>(feedback_age));
   if (feedback_age > 0)
@@ -1642,14 +1682,18 @@ void KortexMultiInterfaceHardware::writeCommandInterfaces()
 return_type KortexMultiInterfaceHardware::write(
   const rclcpp::Time & /*time*/, const rclcpp::Duration & /*period*/)
 {
-  if (!use_test_interfaces_)
+  if (!use_test_interfaces_ && !cycle_stats_.enabled())
   {
     return writeToRobot();
   }
   const auto start = std::chrono::steady_clock::now();
   const return_type result = writeToRobot();
-  test_states_[MAX_WRITE_US] =
-    std::max(test_states_[MAX_WRITE_US], elapsedUs(start, std::chrono::steady_clock::now()));
+  const auto end = std::chrono::steady_clock::now();
+  test_states_[MAX_WRITE_US] = std::max(test_states_[MAX_WRITE_US], elapsedUs(start, end));
+  if (cycle_stats_.enabled())
+  {
+    cycle_stats_.addWrite(start, end);
+  }
   return result;
 }
 
@@ -1852,6 +1896,7 @@ KortexMultiInterfaceHardware::replyCallback(std::uint64_t seq)
       test_states_[LATE_REPLIES] += 1.0;
       test_states_[MAX_REPLY_DELAY_CYCLES] =
         std::max(test_states_[MAX_REPLY_DELAY_CYCLES], static_cast<double>(sent_seq_ - seq));
+      cycle_stats_.addLateReply(sent_seq_ - seq);
     }
     if (error.error_code() == k_api::ERROR_NONE && seq > newest_seq_)
     {
@@ -2043,10 +2088,10 @@ void KortexMultiInterfaceHardware::resetStats()
   last_read_start_ = {};
 }
 
-void KortexMultiInterfaceHardware::updateReadStats(std::chrono::steady_clock::time_point start)
+void KortexMultiInterfaceHardware::updateReadStats(
+  std::chrono::steady_clock::time_point start, std::chrono::steady_clock::time_point end)
 {
-  test_states_[MAX_READ_US] =
-    std::max(test_states_[MAX_READ_US], elapsedUs(start, std::chrono::steady_clock::now()));
+  test_states_[MAX_READ_US] = std::max(test_states_[MAX_READ_US], elapsedUs(start, end));
   if (last_read_start_ != std::chrono::steady_clock::time_point{})
   {
     const double period_us = elapsedUs(last_read_start_, start);

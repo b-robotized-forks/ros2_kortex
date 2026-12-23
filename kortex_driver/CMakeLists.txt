@@ -71,6 +71,7 @@ add_dependencies(KortexApiCpp kortex_api)
 add_library(
   ${PROJECT_NAME}
   SHARED
+  src/cycle_statistics.cpp
   src/hardware_interface.cpp
   src/kortex_math_util.cpp
 )
@@ -110,6 +111,9 @@ install(
 )
 
 if(BUILD_TESTING)
+  find_package(ament_cmake_gmock REQUIRED)
+  ament_add_gmock(test_cycle_statistics test/test_cycle_statistics.cpp src/cycle_statistics.cpp)
+  target_include_directories(test_cycle_statistics PRIVATE include)
 endif()
 
 ## EXPORTS

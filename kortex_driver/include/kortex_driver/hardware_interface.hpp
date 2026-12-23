@@ -48,6 +48,7 @@
 #include "hardware_interface/system_interface.hpp"
 #include "hardware_interface/types/hardware_interface_return_values.hpp"
 
+#include "kortex_driver/cycle_statistics.hpp"
 #include "kortex_driver/visibility_control.h"
 
 #include "BaseClientRpc.h"
@@ -433,13 +434,18 @@ private:
   std::chrono::steady_clock::time_point last_read_start_{};
   double overrun_period_us_ = 1500.0;
 
+  // Cycle times and reply counters, logged by the worker in time windows. Hardware parameters
+  // "statistics_log_period_s" (0: off) and "statistics_cycle_limit_us".
+  CycleStatistics cycle_stats_;
+
   /// read() and write() without the statistics
   return_type readFromRobot(double period);
   return_type writeToRobot();
   /// Set the statistics states to 0.
   void resetStats();
-  /// Update the duration and period statistics at the start and the end of read().
-  void updateReadStats(std::chrono::steady_clock::time_point start);
+  /// Update the duration and period statistics of the test interfaces after read().
+  void updateReadStats(
+    std::chrono::steady_clock::time_point start, std::chrono::steady_clock::time_point end);
 
   /// Switch off all injections of the real-time loop. The TCP exception counter stays: it
   /// ends by itself, and an injected TCP failure of on_deactivate runs later in the worker.
